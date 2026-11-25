@@ -20,4 +20,4 @@ This page records implemented capabilities that distinguish the current RAG serv
 
 ## Design stance
 
-The project favors grounded answers with explicit citations over unsupported responses. Optional features remain opt-in where they increase cost or latency: hybrid retrieval, reranking, self-healing, and monitoring instrumentation.
+The project favors grounded answers with explicit citations over unsupported responses. Optional features remain opt-in where they increase cost or latency: reranking, self-healing, and monitoring instrumentation. HTTP queries default to vector retrieval, while MCP search and question answering default to hybrid retrieval.

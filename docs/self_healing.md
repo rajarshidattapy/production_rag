@@ -11,3 +11,5 @@ Self-healing is opt-in (`RAG_SELF_HEALING_ENABLED=true` or per-request `self_hea
 5. Stop after `RAG_MAX_HEALING_ATTEMPTS`; return a structured abstention when evidence remains insufficient.
 
 Useful controls include `RAG_VERIFIER_ENABLED`, `RAG_RELEVANCE_THRESHOLD`, `RAG_FAITHFULNESS_THRESHOLD`, `RAG_MIN_RETRIEVAL_SCORE`, and the `RAG_HEALING_*` retry settings. It improves reliability for hard questions but increases latency and LLM usage; measure it with [evaluation](evaluation.md) before enabling it broadly.
+
+Omitting `self_heal` uses the server setting; explicitly setting it to `false` disables healing for that request. Healing metadata reports status, attempts, failure types and verification results when available. Verification depends on configured models and thresholds and does not guarantee factual correctness.

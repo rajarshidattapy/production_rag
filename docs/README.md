@@ -7,7 +7,7 @@
 [![CI](https://img.shields.io/github/actions/workflow/status/rajarshidattapy/production_rag/ci.yml?branch=master&style=flat-square&logo=githubactions&logoColor=white&label=CI)](https://github.com/rajarshidattapy/production_rag/actions/workflows/ci.yml)
 [![License](https://img.shields.io/badge/license-proprietary-555555?style=flat-square)](../LICENSE)
 
-[Quickstart](#quickstart) Â· [Architecture](#architecture) Â· [Configuration](#configuration) Â· [Deployment](#deployment) Â· [Observability](#observability)
+[Quickstart](#quickstart) Â· [Architecture](#architecture) Â· [Configuration](#configuration) Â· [Deployment](deploy.md) Â· [Observability](monitoring_observability.md)
 
 </div>
 
@@ -18,9 +18,8 @@
 | **Core** | ![Python](https://img.shields.io/badge/Python-3.11%2B-3776AB?style=flat-square&logo=python&logoColor=white) ![FastAPI](https://img.shields.io/badge/FastAPI-009688?style=flat-square&logo=fastapi&logoColor=white) ![Pydantic](https://img.shields.io/badge/Pydantic-2.14%2B-E92063?style=flat-square&logo=pydantic&logoColor=white) |
 | **Retrieval & models** | ![ChromaDB](https://img.shields.io/badge/ChromaDB-1.5%2B-FFDE2D?style=flat-square) ![OpenAI](https://img.shields.io/badge/OpenAI-412991?style=flat-square&logo=openai&logoColor=white) ![Anthropic](https://img.shields.io/badge/Anthropic-191919?style=flat-square&logo=anthropic&logoColor=white) ![OpenRouter](https://img.shields.io/badge/OpenRouter-6566F1?style=flat-square&logo=openrouter&logoColor=white) |
 | **Observability** | ![OpenTelemetry](https://img.shields.io/badge/OpenTelemetry-1.30%2B-F5A800?style=flat-square&logo=opentelemetry&logoColor=white) ![Prometheus client](https://img.shields.io/badge/Prometheus_client-0.26%2B-E6522C?style=flat-square&logo=prometheus&logoColor=white) ![Grafana](https://img.shields.io/badge/Grafana-F46800?style=flat-square&logo=grafana&logoColor=white) |
-| **Async & messaging** | ![Celery](https://img.shields.io/badge/Celery-37814A?style=flat-square&logo=celery&logoColor=white) ![RabbitMQ](https://img.shields.io/badge/RabbitMQ-FF6600?style=flat-square&logo=rabbitmq&logoColor=white) ![Kafka](https://img.shields.io/badge/Apache_Kafka-231F20?style=flat-square&logo=apachekafka&logoColor=white) ![Redis](https://img.shields.io/badge/Redis-DC382D?style=flat-square&logo=redis&logoColor=white) |
-| **Infra & deploy** | ![Docker](https://img.shields.io/badge/Docker-2496ED?style=flat-square&logo=docker&logoColor=white) ![Kubernetes](https://img.shields.io/badge/Kubernetes-326CE5?style=flat-square&logo=kubernetes&logoColor=white) ![Terraform](https://img.shields.io/badge/Terraform-844FBA?style=flat-square&logo=terraform&logoColor=white) ![Ansible](https://img.shields.io/badge/Ansible-EE0000?style=flat-square&logo=ansible&logoColor=white) ![Caddy](https://img.shields.io/badge/Caddy-1F88C0?style=flat-square&logo=caddy&logoColor=white) |
-| **Cloud** | ![AWS](https://img.shields.io/badge/AWS-232F3E?style=flat-square&logo=amazonwebservices&logoColor=white) ![SageMaker](https://img.shields.io/badge/Amazon_SageMaker-FF9900?style=flat-square) ![Vultr](https://img.shields.io/badge/Vultr-007BFC?style=flat-square&logo=vultr&logoColor=white) |
+| **Async & messaging** | RabbitMQ, Redis |
+| **Deployment** | Docker Compose |
 
 
 ---
@@ -93,7 +92,7 @@ flowchart TD
     RETRY --> MODE
 ```
 
-Hybrid search, reranking, and self-healing are three independent switches, all off by default. Instrumentation is shown separately in [Monitoring & Observability](#monitoring--observability), because it differs by entry point.
+For HTTP queries, hybrid search, reranking, and self-healing are independent switches, all off by default. MCP search and question answering default to hybrid search. Instrumentation is shown separately in [Monitoring & Observability](monitoring_observability.md), because it differs by entry point.
 
 
 ## Quickstart
@@ -110,7 +109,7 @@ Open `http://localhost:8000`, or use the API documentation at `http://localhost:
 
 ## Configuration
 
-Copy `.env.example` to `.env`; all application settings use the `RAG_` prefix. At minimum configure an LLM provider/key. Common optional settings are `RAG_LLM_MODEL`, `RAG_DATA_DIR`, `RAG_CHROMA_PATH`, `RAG_API_KEY`, and `RAG_MCP_ENABLED`. Monitoring uses the separate `MONITOR_` prefix. See the focused guides below before enabling production features.
+Copy `.env.example` to `.env`; application settings commonly use the `RAG_` prefix; provider keys use their own names. At minimum configure an LLM provider/key. Common optional settings are `RAG_LLM_MODEL`, `RAG_DATA_DIR`, `RAG_CHROMA_PATH`, `RAG_API_KEY`, and `RAG_MCP_ENABLED`. Monitoring uses the separate `MONITOR_` prefix. See the focused guides below before enabling production features.
 
 ## Guides
 

@@ -4,7 +4,7 @@ The FastAPI schema is the source of truth while the service is running: `GET /op
 
 ## Authentication
 
-When `RAG_API_KEY` is set, send `Authorization: Bearer <key>` to protected endpoints. Browser users authenticate with the session cookie created by `/auth/register` or `/auth/login`. Health checks and the UI do not require either.
+When `RAG_API_KEY` is set, send `Authorization: Bearer <key>` to protected endpoints. A session cookie created by `/auth/register` or `/auth/login` is additionally required for account and chat endpoints. A session does not replace the bearer key when that key is configured. `/healthz` and the UI are public; `/readyz`, `/stats`, and `/metrics` require the key when configured.
 
 ## Service and observability
 
@@ -56,3 +56,5 @@ When `RAG_API_KEY` is set, send `Authorization: Bearer <key>` to protected endpo
 ## Errors
 
 The API uses standard HTTP status codes: `400` for invalid requests, `401`/`403` for authentication or authorization failures, `404` for missing resources, `429` for rate limits, `503` for unavailable dependencies, and `5xx` for server or upstream failures.
+
+Streaming responses use SSE `data` records containing JSON objects such as `token`, `citations`, or `error`. With healing enabled, the complete answer can be produced before token records are sent. Consult the live schema and client behavior for details.

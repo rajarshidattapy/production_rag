@@ -2,7 +2,7 @@
 
 ## Metrics
 
-`GET /metrics` exposes Prometheus-format HTTP and self-healing metrics. Scrape every replica with Prometheus and build Grafana dashboards and alerts from the aggregated data. `/healthz` is liveness; `/readyz` is readiness; `/stats` is a lightweight operational snapshot.
+`GET /metrics` exposes Prometheus-format HTTP and self-healing metrics. Scrape every replica with Prometheus and build Grafana dashboards and alerts from the aggregated data. `/healthz` is liveness; `/readyz` is readiness; `/stats` is an operational snapshot. When `RAG_API_KEY` is configured, scrapers and readiness checks must provide its bearer token.
 
 ## OpenTelemetry
 
@@ -13,3 +13,5 @@ Pipeline traces cover query, retrieval, reranking, generation, and healing steps
 ## Practical alerts
 
 Alert on readiness failures, elevated HTTP 5xx rate, p95 request latency, queue backlog, and sustained self-healing failures or abstentions. Do not use raw questions or documents as Prometheus labels; that would create unbounded cardinality and expose user data.
+
+The checked-in Compose file starts the application, worker, Chroma, RabbitMQ and Redis; it does not provision Prometheus, Grafana or an OTLP collector. Deploy and secure those separately if needed. Review trace attributes and collector access before sending potentially sensitive input or output metadata to a telemetry backend.

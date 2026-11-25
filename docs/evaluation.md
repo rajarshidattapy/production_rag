@@ -11,10 +11,9 @@ Evaluation turns “it feels better” into a repeatable quality gate.
 ## Run it
 
 ```bash
-python scripts/evaluate.py --create-sample-dataset
-python scripts/evaluate.py --fail-on-threshold
-python scripts/evaluate.py --healing-report --hybrid
-python scripts/evaluate_retrieval.py --modes vector,hybrid,hybrid_reranked
+python -m scripts.evaluate --fail-on-threshold
+python -m scripts.evaluate --healing-report --hybrid
+python -m scripts.evaluate_retrieval --modes vector,hybrid,hybrid_reranked
 ```
 
 ## Why this is compelling
@@ -26,3 +25,5 @@ python scripts/evaluate_retrieval.py --modes vector,hybrid,hybrid_reranked
 5. Threshold-based commands can fail CI, making quality a release criterion instead of a dashboard afterthought.
 
 Keep representative questions, expected answers, and expected sources under `data/golden_dataset/`. Update a baseline only after reviewing an intentional quality change.
+
+`evaluate.py` needs the selected provider key and a populated knowledge base. `--fail-on-threshold` checks faithfulness against `--threshold`; it does not gate every reported metric. In GitHub Actions, a missing provider key causes this evaluation to exit successfully as skipped; inspect the CI summary or logs before treating it as a quality gate. `--create-sample-dataset` writes the configured dataset, so back up an existing dataset before using it. Retrieval evaluation uses a temporary index and the sample corpus by default; `--update-baseline` changes the baseline and should follow review. Use `--help` for options.

@@ -5,10 +5,12 @@
 ```bash
 pytest -q
 pytest -q tests/test_evaluation.py
-python scripts/evaluate_retrieval.py --modes vector,hybrid,hybrid_reranked
+python -m scripts.evaluate_retrieval --modes vector,hybrid,hybrid_reranked
 python scripts/operational_drill.py
 ```
 
 The test suite covers API behavior, ingestion, retrieval, generation, self-healing, access control, citations, observability, and operations. Retrieval evaluation and the operational drill are complementary checks: the first measures relevance; the second exercises failure and recovery behavior.
 
 Run tests with representative provider credentials only when a test explicitly needs a live provider. Unit and integration tests should stub external LLM calls and use isolated runtime data.
+
+The retrieval evaluation loads embedding models and may download model files. The operational drill starts local services and uses temporary data and fake LLM and OTLP endpoints; it prints individual check results, so inspect the report rather than relying only on its process exit status. Run `python scripts/operational_drill.py --out drill-results.json` to retain the results. These checks can take substantially longer than the unit suite.
