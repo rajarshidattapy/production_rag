@@ -44,14 +44,9 @@ class MonitoringSettings(BaseSettings):
         if not isinstance(v, str):
             return ""
         stripped = v.strip()
-        if stripped and not (
-            stripped.startswith("sk-")
-            or stripped.startswith("pk-")
-        ):
+        if stripped and not (stripped.startswith("sk-") or stripped.startswith("pk-")):
             # Do NOT log the key value — even a partial prefix reduces brute-force space.
-            logging.getLogger(__name__).warning(
-                "Monitoring value format might be incorrect"
-            )
+            logging.getLogger(__name__).warning("Monitoring value format might be incorrect")
         return stripped
 
 

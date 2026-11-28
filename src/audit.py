@@ -170,7 +170,7 @@ class AuditMiddleware(BaseHTTPMiddleware):
         finally:
             _current.reset(token)
             route = request.scope.get("route")
-            action = ROUTE_ACTIONS.get((request.method, getattr(route, "path", None)))
+            action = ROUTE_ACTIONS.get((request.method, getattr(route, "path", "")))
             # A 401 elsewhere is usually just "not signed in yet"; a bad API key always counts.
             if action is None and (status == 403 or "denied_by" in details):
                 action = "access.denied"

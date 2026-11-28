@@ -15,8 +15,8 @@ from src.utils.usage import UsageTracker, request_usage
 
 from .extensions import (
     BaseExtension,
-    OTelTracingExtension,
     OTelMetricsExtension,
+    OTelTracingExtension,
 )
 from .tracing import Tracer
 

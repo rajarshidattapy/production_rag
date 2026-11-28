@@ -1,9 +1,9 @@
 from __future__ import annotations
 
+import json
 import logging
 import threading
 import uuid
-import json
 from collections.abc import Generator
 from contextlib import contextmanager
 from typing import Any
@@ -31,7 +31,11 @@ class OTelSpan:
             "metadata": metadata,
         }
         self.span.set_attributes(
-            {"rag.span.kind": "pipeline_step", **_json_attribute("rag.input", input_data), **_json_attribute("rag.metadata", metadata)}
+            {
+                "rag.span.kind": "pipeline_step",
+                **_json_attribute("rag.input", input_data),
+                **_json_attribute("rag.metadata", metadata),
+            }
         )
 
     def __getitem__(self, key: str) -> Any:
@@ -98,12 +102,12 @@ class Tracer:
     def _init_otel(self) -> None:
         try:
             from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
-            from opentelemetry.sdk.resources import RESOURCE_ATTRIBUTES, Resource
+            from opentelemetry.sdk.resources import SERVICE_NAME, Resource
             from opentelemetry.sdk.trace import TracerProvider
             from opentelemetry.sdk.trace.export import BatchSpanProcessor
 
             self._otel_provider = TracerProvider(
-                resource=Resource.create({RESOURCE_ATTRIBUTES.SERVICE_NAME: settings.otel_service_name})
+                resource=Resource.create({SERVICE_NAME: settings.otel_service_name})
             )
             self._otel_provider.add_span_processor(
                 BatchSpanProcessor(
@@ -114,7 +118,9 @@ class Tracer:
                 )
             )
             self._otel_tracer = self._otel_provider.get_tracer(settings.otel_service_name)
-            logger.info("OTel tracing initialised: endpoint=%s", settings.otel_exporter_otlp_endpoint)
+            logger.info(
+                "OTel tracing initialised: endpoint=%s", settings.otel_exporter_otlp_endpoint
+            )
         except Exception as exc:
             logger.warning("OTel tracing unavailable; keeping local trace context: %s", exc)
 
@@ -178,7 +184,9 @@ class Tracer:
         if not self.enabled or self._otel_tracer is None:
             return
         cost = self._pricing.get_cost(provider, model, prompt_tokens, completion_tokens)
-        with self._otel_tracer.start_as_current_span(f"{getattr(span, 'name', 'generate')}.llm_call") as generation:
+        with self._otel_tracer.start_as_current_span(
+            f"{getattr(span, 'name', 'generate')}.llm_call"
+        ) as generation:
             generation.set_attributes(
                 {
                     "gen_ai.system": provider,
