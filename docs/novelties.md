@@ -14,7 +14,7 @@ This page records implemented capabilities that distinguish the current RAG serv
 
 - Synchronous and durable asynchronous ingestion, with RabbitMQ-backed jobs, progress, cancellation, and retry.
 - Browser chat UI, persisted account/chat history, and a read-only MCP interface.
-- Golden-dataset evaluation for answer quality, retrieval metrics, and baseline-versus-healed comparisons.
+- Corpus- and owner-scoped golden-dataset evaluation for answer quality, retrieval metrics, and baseline-versus-healed comparisons.
 - Prometheus metrics plus OpenTelemetry traces and metrics exported through OTLP.
 - OpenAI-, Anthropic-, and OpenRouter-compatible generation paths, with request usage tracking and retry handling.
 

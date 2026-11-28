@@ -109,7 +109,7 @@ Open `http://localhost:8000`, or use the API documentation at `http://localhost:
 
 ## Configuration
 
-Copy `.env.example` to `.env`; application settings commonly use the `RAG_` prefix; provider keys use their own names. At minimum configure an LLM provider/key. Common optional settings are `RAG_LLM_MODEL`, `RAG_DATA_DIR`, `RAG_CHROMA_PATH`, `RAG_API_KEY`, and `RAG_MCP_ENABLED`. Monitoring uses the separate `MONITOR_` prefix. See the focused guides below before enabling production features.
+Copy `.env.example` to `.env`; application settings commonly use the `RAG_` prefix; provider keys use their own names. At minimum configure an LLM provider/key. Common optional settings are `RAG_LLM_MODEL`, `RAG_DATA_DIR`, `RAG_CHROMA_PATH`, `RAG_API_KEY`, and `RAG_MCP_ENABLED`. Monitoring uses the separate `MONITOR_` prefix. Evaluation datasets are intentionally selected per corpus at the command line rather than shared across all uploaded knowledge. See the focused guides below before enabling production features.
 
 ## Guides
 

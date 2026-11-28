@@ -4,8 +4,8 @@
 Indexes a corpus into a throwaway store, runs every golden-dataset question, and scores the
 ranked chunks with Recall@K, Precision@K, MRR, and NDCG@K (see ``src/evaluation/retrieval_metrics``).
 
-    # Check for regressions against the saved baseline (exits 1 on a regression)
-    python -m scripts.evaluate_retrieval
+    # Check a corpus-specific dataset against its saved baseline (exits 1 on a regression)
+    python -m scripts.evaluate_retrieval --dataset tenant-a.jsonl --corpus tenant-a-docs
 
     # Save the current scores as the new baseline, after a deliberate change
     python -m scripts.evaluate_retrieval --update-baseline
@@ -215,8 +215,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
-    parser.add_argument("--dataset", default=str(settings.golden_dataset_path))
-    parser.add_argument("--corpus", default="data/sample_docs")
+    fixture_group = parser.add_mutually_exclusive_group()
+    fixture_group.add_argument("--dataset", help="Golden JSONL for --corpus")
+    fixture_group.add_argument(
+        "--demo-fixture",
+        action="store_true",
+        help="Explicitly use the bundled dataset and data/sample_docs",
+    )
+    parser.add_argument("--corpus", help="Corpus that the golden dataset describes")
     parser.add_argument("--k", type=int, default=settings.top_k_final)
     parser.add_argument(
         "--modes", default="vector,hybrid", help=f"Comma-separated: {', '.join(MODES)}"
@@ -235,6 +241,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--min-gain", type=float, default=0.01, help="Smallest gain worth a change")
     parser.add_argument("--reranker", action="store_true", help="Calibrate with the reranker on")
     args = parser.parse_args(argv)
+    if args.demo_fixture:
+        args.dataset = "data/golden_dataset/dataset.jsonl"
+        args.corpus = "data/sample_docs"
+    elif not args.dataset or not args.corpus:
+        parser.error(
+            "--dataset and --corpus are required; use --demo-fixture for the bundled example"
+        )
 
     # Chroma may still hold its files open at exit, which Windows won't let be deleted.
     with tempfile.TemporaryDirectory(

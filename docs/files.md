@@ -103,7 +103,7 @@ Optional self-healing logic that verifies the generated answer and retries intel
 | Folder                        | Purpose                                                                                          |
 | ----------------------------- | ------------------------------------------------------------------------------------------------ |
 | `chat` (src/chat)             | SQLite chat history, users, authentication, sessions, and rate limits.                           |
-| `evaluation` (src/evaluation) | Golden-dataset evaluation for answer quality, retrieval quality, relevance, and faithfulness.    |
+| `evaluation` (src/evaluation) | Corpus- and owner-scoped golden-dataset evaluation for answer quality, retrieval quality, relevance, and faithfulness.    |
 | `monitoring` (src/monitoring) | Prometheus metrics, OpenTelemetry tracing, Langfuse hooks, pricing/usage tracking wrappers.      |
 | `translator` (src/translator) | English, German, and Spanish translation catalogs (`.po` source / `.mo` compiled).               |
 | `utils` (src/utils)           | Shared retry logic, language translation helpers, page-number query parsing, and usage counters. |
@@ -116,8 +116,8 @@ Optional self-healing logic that verifies the generated answer and retries intel
 | ------------------------------------------------------------------------------------------------------ | --------------------------------------------------------------------------- |
 | `ingest.py` (scripts/ingest.py)                                | Index a document or directory from the command line.                        |
 | `query.py` (scripts/query.py)                                    | Ask the knowledge base from the command line.                               |
-| `evaluate.py` (scripts/evaluate.py)                        | Run answer-quality evaluation against a golden dataset.                     |
-| `evaluate_retrieval.py` (scripts/evaluate\_retrieval.py) | Measure Recall, Precision, MRR, and NDCG for vector/hybrid/reranked search. |
+| `evaluate.py` (scripts/evaluate.py)                        | Run answer-quality evaluation against an explicitly selected corpus dataset, optionally scoped to an owner.                     |
+| `evaluate_retrieval.py` (scripts/evaluate\_retrieval.py) | Measure Recall, Precision, MRR, and NDCG for an explicitly selected corpus/dataset pair. |
 | `load_test.py` (scripts/load\_test.py)                             | Concurrent-load and soak testing for `/query`.                              |
 | `operational_drill.py` (scripts/operational\_drill.py)           | Exercises operational failure/recovery scenarios.                           |
 | `bench_vector_store.py` (scripts/bench\_vector\_store.py)        | Benchmarks vector-store performance.                                        |
@@ -134,7 +134,7 @@ Optional self-healing logic that verifies the generated answer and retries intel
 | Folder/file                             | Contents                                                                  |
 | --------------------------------------- | ------------------------------------------------------------------------- |
 | `sample_docs` (data/sample\_docs)       | Small example documents used for demos and retrieval evaluation.          |
-| `golden_dataset` (data/golden\_dataset) | Question/answer datasets and expected sources for regression evaluation.  |
+| `golden_dataset` (data/golden\_dataset) | Bundled sample-corpus fixtures; store customer datasets and baselines with their evaluated corpus.  |
 | `uploads/`                              | PDFs uploaded from the browser UI.                                        |
 | `chroma_db/`, `chroma_server/`          | Persisted ChromaDB vector-store files.                                    |
 | `bm25_index_rag_docs_en.json`           | Persisted English BM25 keyword index.                                     |

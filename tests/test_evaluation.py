@@ -510,6 +510,37 @@ class TestEvaluationRunner:
         contexts_passed = mock_scorer.score.call_args[0][1]
         assert contexts_passed[0]["document"] == "Full document text"
 
+    def test_evaluation_runner_scopes_queries_to_owner(self) -> None:
+        """A tenant evaluation cannot retrieve another owner's corpus."""
+        from unittest.mock import MagicMock
+
+        from src.pipeline import retrieval_owners
+
+        pipeline = MagicMock()
+        observed_owners: list[tuple[str, ...] | None] = []
+
+        def query(*_args, **_kwargs):
+            observed_owners.append(retrieval_owners.get())
+            citation = MagicMock(text="Tenant document", source="tenant-doc.txt")
+            return "Answer", [citation]
+
+        pipeline.query.side_effect = query
+        runner = EvaluationRunner(pipeline=pipeline, owners=("tenant-a",), max_workers=1)
+        for scorer, response in (
+            (runner.scorer, {"faithful": True, "faithfulness_score": 1.0}),
+            (runner.relevance_scorer, {"relevant": True, "relevance_score": 1.0}),
+            (runner.context_precision_scorer, {"context_precision_score": 1.0}),
+            (runner.context_recall_scorer, {"context_recall_score": 1.0}),
+        ):
+            scorer.score = MagicMock(return_value=response)
+
+        runner._evaluate_single(
+            EvalExample(question="Question", reference_answer="Answer"), False, False
+        )
+
+        assert observed_owners == [("tenant-a",)]
+        assert retrieval_owners.get() is None
+
     def test_faithfulness_scorer_anthropic_mocked(self) -> None:
         """Verify FaithfulnessScorer scoring and Anthropic messages API integration using mock responses."""
         from unittest.mock import patch

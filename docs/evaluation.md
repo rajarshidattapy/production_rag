@@ -8,13 +8,22 @@ Evaluation turns “it feels better” into a repeatable quality gate.
 - Retrieval Recall@K, Precision@K, MRR, NDCG, and hit rate.
 - Baseline versus self-healed outcomes, including abstentions and repair attempts.
 
+## Scope every evaluation to its corpus
+
+A golden dataset is not universal: its questions, reference answers, and expected sources must describe one indexed corpus (and, for private documents, one owner/account). Embeddings make that corpus searchable; they do not supply stable evaluation questions. When documents, chunking, or retrieval behavior changes, review and version the matching dataset and its retrieval baseline.
+
+The checked-in dataset is a demo fixture for `data/sample_docs` only. The commands require an explicit dataset so a service deployment cannot accidentally evaluate a customer's corpus with those sample questions.
+
+Use stable document identifiers or source paths in `expected_sources`; do not use vector or chunk IDs, which can change on re-indexing.
+
 ## Run it
 
 ```bash
-python -m scripts.evaluate --fail-on-threshold
-python -m scripts.evaluate --healing-report --hybrid
-python -m scripts.evaluate_retrieval --modes vector,hybrid,hybrid_reranked
+python -m scripts.evaluate --dataset tenant-a/golden.jsonl --owner tenant-a --fail-on-threshold
+python -m scripts.evaluate_retrieval --dataset tenant-a/golden.jsonl --corpus tenant-a/documents --modes vector,hybrid,hybrid_reranked
 ```
+
+For the repository's sample corpus only, use `--demo-dataset` for answer evaluation or `--demo-fixture` for retrieval evaluation. To copy the demo fixture for review, run `python -m scripts.evaluate --create-sample-dataset --dataset tenant-a/golden.jsonl`; it will not overwrite the checked-in fixture. Baseline-vs-healing evaluation likewise requires `--healing-dataset <path>` and honors `--owner`.
 
 ## Why this is compelling
 
@@ -24,6 +33,6 @@ python -m scripts.evaluate_retrieval --modes vector,hybrid,hybrid_reranked
 4. Healing reports quantify whether retries improve outcomes rather than merely adding latency and cost.
 5. Threshold-based commands can fail CI, making quality a release criterion instead of a dashboard afterthought.
 
-Keep representative questions, expected answers, and expected sources under `data/golden_dataset/`. Update a baseline only after reviewing an intentional quality change.
+Keep representative questions, expected answers, and expected sources with the tenant/corpus they evaluate. Update a baseline only after reviewing an intentional quality change. Generate candidate questions if useful, but require domain review before marking them golden; otherwise a system can validate its own errors.
 
-`evaluate.py` needs the selected provider key and a populated knowledge base. `--fail-on-threshold` checks faithfulness against `--threshold`; it does not gate every reported metric. In GitHub Actions, a missing provider key causes this evaluation to exit successfully as skipped; inspect the CI summary or logs before treating it as a quality gate. `--create-sample-dataset` writes the configured dataset, so back up an existing dataset before using it. Retrieval evaluation uses a temporary index and the sample corpus by default; `--update-baseline` changes the baseline and should follow review. Use `--help` for options.
+`evaluate.py` needs the selected provider key and a populated knowledge base. `--owner` applies the service's normal document-visibility boundary; omit it only for a deliberately shared, single-corpus deployment. `--fail-on-threshold` checks faithfulness against `--threshold`; it does not gate every reported metric. In GitHub Actions, a missing provider key causes this evaluation to exit successfully as skipped; inspect the CI summary or logs before treating it as a quality gate. Retrieval evaluation builds a temporary index from the supplied `--corpus`; `--update-baseline` changes the baseline and should follow review. Use `--help` for options.

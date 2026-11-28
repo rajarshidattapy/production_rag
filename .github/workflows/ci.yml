@@ -81,4 +81,4 @@ jobs:
       # Fails on a drop beyond the tolerance against data/golden_dataset/retrieval_baseline.json.
       # The wider tolerance allows for small numeric differences between machines.
       - name: Check retrieval quality against the baseline
-        run: python -m scripts.evaluate_retrieval --modes vector,hybrid,hybrid_reranked --tolerance 0.05
+        run: python -m scripts.evaluate_retrieval --demo-fixture --modes vector,hybrid,hybrid_reranked --tolerance 0.05

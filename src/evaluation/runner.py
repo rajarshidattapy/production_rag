@@ -17,7 +17,7 @@ from src.evaluation.metrics import (
     ContextRecallScorer,
     FaithfulnessScorer,
 )
-from src.pipeline import RAGPipeline
+from src.pipeline import RAGPipeline, retrieval_owners
 
 logger = logging.getLogger(__name__)
 
@@ -58,6 +58,7 @@ class EvaluationRunner:
         eval_provider: Literal["openai", "anthropic"] = "openai",
         results_dir: Path | str | None = None,
         max_workers: int = 4,
+        owners: tuple[str, ...] | None = None,
     ) -> None:
         self.pipeline = pipeline or RAGPipeline()
         self.dataset = dataset or GoldenDataset()
@@ -66,6 +67,10 @@ class EvaluationRunner:
         self.eval_provider = eval_provider
         self.results_dir = Path(results_dir) if results_dir else Path("data/eval_results")
         self.max_workers = max_workers
+        # Evaluation must use the same visibility boundary as the knowledge base it
+        # measures. ``None`` preserves the trusted, all-documents behavior used by
+        # local single-corpus deployments; service callers should pass one owner.
+        self.owners = owners
 
         self.scorer = FaithfulnessScorer(model=eval_model, provider=eval_provider)
         self.relevance_scorer = AnswerRelevanceScorer(model=eval_model, provider=eval_provider)
@@ -146,12 +151,17 @@ class EvaluationRunner:
         """Evaluate a single example."""
         # Only pass self_heal when set so pipelines/wrappers without it still work.
         extra = {} if self_heal is None else {"self_heal": self_heal}
-        answer, citations = self.pipeline.query(
-            example.question,
-            use_hybrid=use_hybrid,
-            use_reranker=use_reranker,
-            **extra,
-        )
+        owner_token = retrieval_owners.set(self.owners) if self.owners is not None else None
+        try:
+            answer, citations = self.pipeline.query(
+                example.question,
+                use_hybrid=use_hybrid,
+                use_reranker=use_reranker,
+                **extra,
+            )
+        finally:
+            if owner_token is not None:
+                retrieval_owners.reset(owner_token)
 
         # Build contexts from citations for faithfulness scoring
         contexts = [{"document": c.text, "metadata": {"source": c.source}} for c in citations]
@@ -205,6 +215,8 @@ class EvaluationRunner:
         data = {
             "timestamp": timestamp,
             "threshold": self.faithfulness_threshold,
+            "dataset_path": str(self.dataset.path),
+            "owners": list(self.owners) if self.owners is not None else None,
             "results": [asdict(r) for r in results],
             "summary": self.summarize(results),
         }

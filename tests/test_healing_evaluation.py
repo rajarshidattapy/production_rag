@@ -149,6 +149,36 @@ def test_false_positive_healing_detected(tmp_path: Path) -> None:
     assert s["false_positive_healing_rate"] == 1.0
 
 
+def test_healing_evaluation_scopes_both_queries_to_owner(tmp_path: Path) -> None:
+    from src.pipeline import retrieval_owners
+
+    pipeline = MagicMock()
+    observed: list[tuple[str, ...] | None] = []
+
+    def baseline(*_args, **_kwargs):
+        observed.append(retrieval_owners.get())
+        return "RRF uses a constant k of 60 [1].", CIT
+
+    def healed(*_args, **_kwargs):
+        observed.append(retrieval_owners.get())
+        return _recovered()
+
+    pipeline.query.side_effect = baseline
+    pipeline.query_with_healing.side_effect = healed
+    evaluator = HealingEvaluator(
+        pipeline,
+        dataset=_dataset(tmp_path),
+        owners=("tenant-a",),
+        faithfulness_scorer=_scorer("faithfulness_score", 1.0),
+        relevance_scorer=_scorer("relevance_score", 1.0),
+    )
+
+    evaluator._evaluate(evaluator.dataset.examples[0], use_hybrid=True, use_reranker=False)
+
+    assert observed == [("tenant-a",), ("tenant-a",)]
+    assert retrieval_owners.get() is None
+
+
 def test_runner_passes_self_heal_only_when_set(tmp_path: Path) -> None:
     pipeline = MagicMock()
     pipeline.query.return_value = ("a", [])

@@ -31,7 +31,7 @@ Use this as the release gate, not as a claim that every deployment is automatica
 - Data, database, and broker volumes are durable and backup/restore has been tested.
 - `/healthz`, `/readyz`, Prometheus scraping, and OTLP export are monitored.
 - The full test suite, retrieval evaluation, and operational drill pass in the target-like environment.
-- Golden-dataset thresholds and self-healing behavior are reviewed for the intended workload.
+- Golden datasets, baselines, thresholds, and self-healing behavior are reviewed per deployed corpus/owner; the bundled demo fixture is never used as a customer quality gate.
 - Capacity tests cover expected document count, concurrent requests, queue backlog, and LLM-provider failures.
 
 ## Explicit decisions
