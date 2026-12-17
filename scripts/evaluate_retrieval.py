@@ -47,7 +47,9 @@ def _fingerprint(paths: Sequence[Path]) -> str:
     digest = hashlib.sha256()
     for path in sorted(paths):
         digest.update(path.name.encode())
-        digest.update(path.read_bytes().replace(b"\r\n", b"\n"))  # same hash on CRLF and LF checkouts
+        digest.update(
+            path.read_bytes().replace(b"\r\n", b"\n")
+        )  # same hash on CRLF and LF checkouts
     return digest.hexdigest()[:16]
 
 
