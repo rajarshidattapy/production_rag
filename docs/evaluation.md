@@ -5,6 +5,7 @@ Evaluation turns “it feels better” into a repeatable quality gate.
 ## What is measured
 
 - Answer faithfulness and relevance against a golden dataset.
+- Optional DeepEval G-Eval answer correctness against reference answers.
 - Retrieval Recall@K, Precision@K, MRR, NDCG, and hit rate.
 - Baseline versus self-healed outcomes, including abstentions and repair attempts.
 
@@ -24,6 +25,19 @@ python -m scripts.evaluate_retrieval --dataset tenant-a/golden.jsonl --corpus te
 ```
 
 For the repository's sample corpus only, use `--demo-dataset` for answer evaluation or `--demo-fixture` for retrieval evaluation. To copy the demo fixture for review, run `python -m scripts.evaluate --create-sample-dataset --dataset tenant-a/golden.jsonl`; it will not overwrite the checked-in fixture. Baseline-vs-healing evaluation likewise requires `--healing-dataset <path>` and honors `--owner`.
+
+## Optional DeepEval correctness
+
+Install the optional extra into the evaluation environment, then run the normal evaluation with correctness enabled:
+
+```bash
+pip install -e ".[deepeval]"
+python -m scripts.evaluate --dataset tenant-a/golden.jsonl --owner tenant-a --deepeval-correctness --deepeval-model gpt-4o-mini
+```
+
+The judge compares each generated answer with its nonempty `reference_answer` using DeepEval G-Eval. The score and reason are saved per example, and `avg_correctness` appears in reports and CI summaries. The selected `--provider` supplies the judge provider and credentials through the existing LLM client; `--deepeval-model` defaults to `RAG_LLM_MODEL`. Use a model supported by the chosen provider. Questions, generated answers, and reference answers are sent to that provider. This adds model calls, latency, and cost. Scores are LLM judgments, so calibrate the criteria on human-reviewed examples. Incorrect or malformed judge output fails evaluation; it is not silently scored as a pass.
+
+Correctness does not change the existing pass/fail gate: `--fail-on-threshold` still gates only average faithfulness. DeepEval correctness is not available for `--healing-report`; the regular evaluation can use `--self-heal` with it.
 
 ## Why this is compelling
 
