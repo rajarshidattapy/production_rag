@@ -40,6 +40,8 @@ class EvalResult:
     contexts_used: int = 0
     contexts: list[dict[str, Any]] = field(default_factory=list)
     passed: bool = False
+    correctness_score: float | None = None
+    correctness_reason: str | None = None
 
 
 class EvaluationRunner:
@@ -59,6 +61,7 @@ class EvaluationRunner:
         results_dir: Path | str | None = None,
         max_workers: int = 4,
         owners: tuple[str, ...] | None = None,
+        correctness_scorer: Any | None = None,
     ) -> None:
         self.pipeline = pipeline or RAGPipeline()
         self.dataset = dataset or GoldenDataset()
@@ -71,6 +74,7 @@ class EvaluationRunner:
         # measures. ``None`` preserves the trusted, all-documents behavior used by
         # local single-corpus deployments; service callers should pass one owner.
         self.owners = owners
+        self.correctness_scorer = correctness_scorer
 
         self.scorer = FaithfulnessScorer(model=eval_model, provider=eval_provider)
         self.relevance_scorer = AnswerRelevanceScorer(model=eval_model, provider=eval_provider)
@@ -185,6 +189,12 @@ class EvaluationRunner:
         recall_result = self.context_recall_scorer.score(example.reference_answer, contexts)
         context_recall_score = recall_result.get("context_recall_score", 0.0)
 
+        correctness = None
+        if self.correctness_scorer is not None:
+            correctness = self.correctness_scorer.score(
+                example.question, answer, example.reference_answer
+            )
+
         return EvalResult(
             example_id=example.id,
             question=example.question,
@@ -200,6 +210,8 @@ class EvaluationRunner:
             contexts_used=len(citations),
             contexts=contexts,
             passed=faithfulness_score >= self.faithfulness_threshold,
+            correctness_score=correctness[0] if correctness is not None else None,
+            correctness_reason=correctness[1] if correctness is not None else None,
         )
 
     # ------------------------------------------------------------------
@@ -240,7 +252,7 @@ class EvaluationRunner:
         faithful = sum(1 for r in results if r.is_faithful)
         relevant = sum(1 for r in results if r.is_relevant)
 
-        return {
+        summary = {
             "count": len(results),
             "passed": passed,
             "failed": len(results) - passed,
@@ -255,6 +267,12 @@ class EvaluationRunner:
             "avg_context_recall": round(sum(recall_scores) / len(recall_scores), 4),
             "avg_contexts_used": round(sum(r.contexts_used for r in results) / len(results), 1),
         }
+        correctness_scores = [
+            r.correctness_score for r in results if r.correctness_score is not None
+        ]
+        if correctness_scores:
+            summary["avg_correctness"] = round(sum(correctness_scores) / len(correctness_scores), 4)
+        return summary
 
     def _check_threshold(self, results: list[EvalResult]) -> bool:
         """Check if aggregate scores meet the quality threshold."""
@@ -278,6 +296,8 @@ class EvaluationRunner:
         print(f"  Avg answer relevance:{summary['avg_answer_relevance']:.4f}")
         print(f"  Avg context precision:{summary['avg_context_precision']:.4f}")
         print(f"  Avg context recall: {summary['avg_context_recall']:.4f}")
+        if "avg_correctness" in summary:
+            print(f"  Avg correctness:     {summary['avg_correctness']:.4f}")
         print(f"  Threshold:           {self.faithfulness_threshold}")
         print()
 

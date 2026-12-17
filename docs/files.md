@@ -103,7 +103,7 @@ Optional self-healing logic that verifies the generated answer and retries intel
 | Folder                        | Purpose                                                                                          |
 | ----------------------------- | ------------------------------------------------------------------------------------------------ |
 | `chat` (src/chat)             | SQLite chat history, users, authentication, sessions, and rate limits.                           |
-| `evaluation` (src/evaluation) | Corpus- and owner-scoped golden-dataset evaluation for answer quality, retrieval quality, relevance, and faithfulness.    |
+| `evaluation` (src/evaluation) | Corpus- and owner-scoped golden-dataset evaluation for answer quality, retrieval quality, relevance, and faithfulness; `deepeval_scorer.py` adds optional reference-based correctness. |
 | `monitoring` (src/monitoring) | Prometheus metrics, OpenTelemetry tracing, Langfuse hooks, pricing/usage tracking wrappers.      |
 | `translator` (src/translator) | English, German, and Spanish translation catalogs (`.po` source / `.mo` compiled).               |
 | `utils` (src/utils)           | Shared retry logic, language translation helpers, page-number query parsing, and usage counters. |

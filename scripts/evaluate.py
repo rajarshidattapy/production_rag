@@ -81,6 +81,16 @@ def main() -> None:
         help="LLM provider for the judge model (default: from RAG_LLM_PROVIDER env var)",
     )
     parser.add_argument(
+        "--deepeval-correctness",
+        action="store_true",
+        help="Also score answer correctness against the reference with optional DeepEval",
+    )
+    parser.add_argument(
+        "--deepeval-model",
+        default=settings.llm_model,
+        help="Judge model for DeepEval (default: RAG_LLM_MODEL)",
+    )
+    parser.add_argument(
         "--self-heal",
         action="store_true",
         help="Run the standard evaluation with the self-healing loop enabled",
@@ -112,6 +122,8 @@ def main() -> None:
         parser.error("--dataset is required; use --demo-dataset only for data/sample_docs")
     if args.healing_report and not args.healing_dataset:
         parser.error("--healing-report requires --healing-dataset")
+    if args.healing_report and args.deepeval_correctness:
+        parser.error("--deepeval-correctness is not supported with --healing-report")
     dataset_path = demo_dataset_path if args.demo_dataset else args.dataset
 
     # Create sample dataset if requested
@@ -197,12 +209,21 @@ def main() -> None:
         return
 
     dataset = GoldenDataset(dataset_path)
+    correctness_scorer = None
+    if args.deepeval_correctness:
+        from src.evaluation.deepeval_scorer import DeepEvalCorrectnessScorer
+
+        try:
+            correctness_scorer = DeepEvalCorrectnessScorer(args.provider, args.deepeval_model)
+        except ImportError as exc:
+            parser.error(str(exc))
     runner = EvaluationRunner(
         pipeline=pipeline,
         dataset=dataset,
         faithfulness_threshold=args.threshold,
         eval_provider=args.provider,
         owners=(args.owner,) if args.owner else None,
+        correctness_scorer=correctness_scorer,
     )
 
     try:
