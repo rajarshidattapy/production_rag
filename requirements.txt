@@ -19,6 +19,8 @@ sentence-transformers>=6.2.0         # Embedding models + cross-encoders
 # Generation
 openai>=3.37.0                        # OpenAI LLM backend
 anthropic>=2.1.0                    # Anthropic LLM backend
+sqlglot>=26,<28                       # PostgreSQL query validation
+psycopg[binary]>=3.2,<4              # Read-only PostgreSQL access
 
 # Utilities
 tqdm>=4.70.1                         # Progress bars

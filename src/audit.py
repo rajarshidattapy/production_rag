@@ -49,6 +49,7 @@ ROUTE_ACTIONS: dict[tuple[str, str], str] = {
     ("POST", "/ingest/jobs/{job_id}/cancel"): "ingest_job.cancel",
     ("POST", "/ingest/jobs/{job_id}/retry"): "ingest_job.retry",
     ("POST", "/query"): "query",
+    ("POST", "/query/sql"): "query.sql",
     ("POST", "/query/stream"): "query",
     ("POST", "/chats/{chat_id}/messages"): "query",
     ("GET", "/chunks/{chunk_id}"): "passage.read",
