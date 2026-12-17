@@ -30,10 +30,13 @@ When `RAG_API_KEY` is set, send `Authorization: Bearer <key>` to protected endpo
 | POST | `/ingest/jobs/{job_id}/cancel` | Request cancellation. |
 | POST | `/ingest/jobs/{job_id}/retry` | Retry a failed or cancelled job. |
 | POST | `/query` | Return an answer and citation previews. |
+| POST | `/query/sql` | Generate and execute a restricted PostgreSQL SELECT; return SQL, columns, rows, and truncation status. |
 | POST | `/query/stream` | Stream answer events as server-sent events. |
 | GET | `/chunks/{chunk_id}` | Fetch the full passage behind a citation preview. |
 
 `/query` and `/query/stream` accept a question plus optional retrieval controls: `top_k`, `use_hybrid`, `use_reranker`, and `self_heal`. Responses contain `answer` and `citations`; healed requests may also contain `healing` metadata. The API returns `X-Request-ID` on responses and usage headers where available.
+
+`POST /query/sql` accepts `{"question": "How many sales?"}` and returns `sql`, `columns`, `rows` and `truncated`. It returns up to 100 rows, requires a configured API key, and does not use document citations, streaming, self-healing, or document owner permissions. SQL generation sends the configured schema and question to the LLM provider. See [security](security.md) before configuring database access.
 
 ## Accounts and chats
 

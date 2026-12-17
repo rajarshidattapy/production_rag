@@ -20,6 +20,8 @@ setup(
         "sentence-transformers>=2.2.0",
         "numpy>=1.24.0",
         "openai>=1.0.0",
+        "sqlglot>=26,<28",
+        "psycopg[binary]>=3.2,<4",
         "redis[hiredis]>=7.3,<9",
         "pika>=1.3.2,<2",
     ],

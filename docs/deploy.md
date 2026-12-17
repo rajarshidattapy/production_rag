@@ -18,6 +18,7 @@ The checked-in Compose configuration is a local starting point. It publishes the
 - Set `RAG_SESSION_COOKIE_SECURE=true` under HTTPS.
 - Use durable volumes for data, Chroma, SQLite, and message-broker state.
 - Configure `RAG_API_KEY`, host validation for MCP, and a restrictive CORS policy.
+- If enabling `/query/sql`, provision a dedicated restricted PostgreSQL role and replica, and configure the schema and connection as described in [security](security.md). All API-key holders share this role.
 - Run the API and worker separately; monitor queue depth and worker health.
 - Scrape Prometheus and export OTLP telemetry before relying on the service operationally.
 

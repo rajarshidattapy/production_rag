@@ -5,6 +5,7 @@
 ```bash
 pytest -q
 pytest -q tests/test_evaluation.py
+pytest -q tests/test_text2sql.py
 python -m scripts.evaluate_retrieval --demo-fixture --modes vector,hybrid,hybrid_reranked
 python scripts/operational_drill.py
 ```

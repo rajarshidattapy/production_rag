@@ -39,6 +39,8 @@ Query -> Detect language -> Vector search            (default)
                          -> Context budget -> LLM -> Answer + citation list
                          -> Verify and repair        (only if self_heal=true)
 
+POST /query/sql -> generate PostgreSQL SELECT -> validate -> read-only database -> SQL + rows
+
 MCP clients -> /mcp (read-only) -> search_knowledge_base, ask_knowledge_base, get_passage,
                                get_section, list_documents, knowledge_base_info
 ```
@@ -110,6 +112,8 @@ Open `http://localhost:8000`, or use the API documentation at `http://localhost:
 ## Configuration
 
 Copy `.env.example` to `.env`; application settings commonly use the `RAG_` prefix; provider keys use their own names. At minimum configure an LLM provider/key. Common optional settings are `RAG_LLM_MODEL`, `RAG_DATA_DIR`, `RAG_CHROMA_PATH`, `RAG_API_KEY`, and `RAG_MCP_ENABLED`. Monitoring uses the separate `MONITOR_` prefix. Evaluation datasets are intentionally selected per corpus at the command line rather than shared across all uploaded knowledge. See the focused guides below before enabling production features.
+
+The separate Text-to-SQL endpoint is disabled until `RAG_TEXT2SQL_DSN`, `RAG_TEXT2SQL_SCHEMA`, and `RAG_API_KEY` are configured. It uses a shared PostgreSQL role, not document owner permissions; read [security](security.md) before enabling it.
 
 ## Guides
 
