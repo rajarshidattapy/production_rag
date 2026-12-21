@@ -7,7 +7,7 @@
 [![CI](https://img.shields.io/github/actions/workflow/status/rajarshidattapy/production_rag/ci.yml?branch=master&style=flat-square&logo=githubactions&logoColor=white&label=CI)](https://github.com/rajarshidattapy/production_rag/actions/workflows/ci.yml)
 [![License](https://img.shields.io/badge/license-proprietary-555555?style=flat-square)](../LICENSE)
 
-[Quickstart](#quickstart) Â· [Architecture](#architecture) Â· [Configuration](#configuration) Â· [Deployment](deploy.md) Â· [Observability](monitoring_observability.md)
+[Quickstart](#quickstart) · [Architecture](#architecture) · [Configuration](#configuration) · [Deployment](deploy.md) · [Observability](monitoring_observability.md)
 
 </div>
 

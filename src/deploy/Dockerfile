@@ -45,8 +45,10 @@ COPY src ./src
 COPY scripts ./scripts
 COPY setup.py index.html ./
 
-# Install curl for health checks, then drop cache
-RUN apt-get update && apt-get install -y --no-install-recommends curl \
+# Apply Debian security updates (the slim base lags behind), install curl for
+# health checks, then drop cache
+RUN apt-get update && apt-get upgrade -y \
+    && apt-get install -y --no-install-recommends curl \
     && rm -rf /var/lib/apt/lists/*
 
 # Run as a non-root user
