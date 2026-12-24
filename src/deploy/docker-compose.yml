@@ -1,6 +1,6 @@
 services:
   rabbitmq:
-    image: rabbitmq:4.2.9-alpine
+    image: docker.io/library/rabbitmq:4.2.9-alpine
     container_name: rag-rabbitmq
     environment:
       RABBITMQ_DEFAULT_USER: rag
@@ -15,9 +15,9 @@ services:
       start_period: 20s
 
   redis:
-    image: redis:7.2.17-alpine
+    image: docker.io/library/redis:7.2.17-alpine
     container_name: rag-redis
-    command: redis-server --save "" --appendonly no --maxmemory 256mb --maxmemory-policy allkeys-lru
+    command: ["redis-server", "--save", "", "--appendonly", "no", "--maxmemory", "256mb", "--maxmemory-policy", "allkeys-lru"]
     # Cache and rate-limit state is intentionally ephemeral and Redis is not published to the host.
     restart: unless-stopped
     healthcheck:
@@ -27,13 +27,13 @@ services:
       retries: 5
 
   chroma:
-    image: chromadb/chroma:1.5.9
+    image: docker.io/chromadb/chroma:1.5.9
     container_name: rag-chromadb
     volumes:
       # Chroma 1.x persists to /data (see /config.yaml in the image), not /chroma/chroma.
       - chroma_data:/data
     # No host port mapping: Chroma is reachable only over the internal
-    # Docker network (by the `api` service, via RAG_CHROMA_HOST=chroma).
+    # Compose network (by the `api` service, via RAG_CHROMA_HOST=chroma).
     # A published host port here would expose Chroma's unauthenticated
     # REST API directly to the network, bypassing the API service's
     # optional bearer-auth entirely (see chromadb PYSEC-2026-311 —
@@ -83,11 +83,11 @@ services:
       - OPENAI_API_KEY=${OPENAI_API_KEY:-}
       - ANTHROPIC_API_KEY=${ANTHROPIC_API_KEY:-}
     volumes:
-      - ../../data:/app/data
+      - ../../data:/app/data:z
       # Secrets as files, one per variable named in lowercase (openai_api_key, rag_api_key,
       # rag_rabbitmq_url, ...). A file here wins over the variable above, so production
-      # keeps keys out of .env and `docker inspect`. Owner uid 1001, mode 600.
-      - ../../secrets:/run/secrets:ro
+      # keeps keys out of .env and container metadata. Container owner UID 1001, mode 600.
+      - ../../secrets:/run/secrets:ro,z
     depends_on:
       chroma:
         condition: service_healthy
@@ -124,8 +124,8 @@ services:
       - OPENAI_API_KEY=${OPENAI_API_KEY:-}
       - ANTHROPIC_API_KEY=${ANTHROPIC_API_KEY:-}
     volumes:
-      - ../../data:/app/data
-      - ../../secrets:/run/secrets:ro
+      - ../../data:/app/data:z
+      - ../../secrets:/run/secrets:ro,z
     depends_on:
       chroma:
         condition: service_healthy

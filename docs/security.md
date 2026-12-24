@@ -2,6 +2,8 @@
 
 Use HTTPS, a strong `RAG_API_KEY`, secure session cookies, and restrictive CORS origins for deployments. Keep provider credentials in secret files or environment variables and out of version control. Restrict access to Chroma, Redis, RabbitMQ, metrics, backups, and data volumes. Configure `RAG_MCP_ALLOWED_HOSTS` when exposing MCP.
 
+For Compose, the API and worker run as UID/GID `1001:1001` and share a read-only secret mount. Set file ownership for the selected engine and keep permissions at `600`. See [local deployment](deploy.md#local-compose).
+
 Ingestion screening detects certain hidden text, injection signals, credentials, and configurable PII; it does not guarantee that all malicious content is detected. Review access controls, retention, secrets rotation, and backup restoration before launch. See [deployment](deploy.md).
 
 
