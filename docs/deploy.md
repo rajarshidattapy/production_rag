@@ -2,11 +2,41 @@
 
 ## Local Compose
 
+Run the commands from the repository root. Copy `.env.example` to `.env`, set your provider key, and comment out the example `RAG_RABBITMQ_URL` to use the stack's private broker. If you run a custom broker, set a URL reachable from the API and worker containers.
+
+### Docker
+
+Use Docker Engine with the Compose plugin, or Docker Desktop in Linux container mode.
+
 ```bash
-docker compose -f src/deploy/docker-compose.yml up --build
+docker compose --env-file .env -f src/deploy/docker-compose.yml up --build -d
 ```
 
-The deployment definition runs the API, ingestion worker, RabbitMQ, Redis, and supporting services. Provide secrets through environment variables or mounted secret files; never bake `.env` into an image.
+On Linux, give container UID/GID `1001:1001` write access to `data/` and read access to any mounted secret files. Make sure the `secrets/` directory is traversable by that UID if you supply secrets.
+
+### Podman
+
+Use rootless Podman 5.x with the `podman-compose` 1.6 or newer provider. On Windows, run these commands inside a Linux WSL distribution with the checkout on its Linux filesystem. Make sure the invoking user can write to `data/` and read any files in `secrets/`.
+
+```bash
+export PODMAN_COMPOSE_PROVIDER=podman-compose
+podman compose --env-file .env -f src/deploy/docker-compose.yml -f src/deploy/podman-compose.override.yml up --build -d
+```
+
+The override maps the invoking user to the image's app user, `1001:1001`. The `:z` mount labels let the API and worker share `data/` and `secrets/` on SELinux hosts. See the [Podman Compose provider options](https://docs.podman.io/en/stable/markdown/podman-compose.1.html) and [Podman volume options](https://docs.podman.io/en/stable/markdown/podman-run.1.html#volume-v-source-volume-host-dir-container-dir-options).
+
+### Verify and stop
+
+Open `http://localhost:8000` after `GET /healthz` succeeds. The stack runs the API, ingestion worker, RabbitMQ, Redis, and Chroma. See [container smoke checks](testing.md#container-smoke-check) for readiness and worker checks.
+
+```bash
+docker compose --env-file .env -f src/deploy/docker-compose.yml down
+podman compose --env-file .env -f src/deploy/docker-compose.yml -f src/deploy/podman-compose.override.yml down
+```
+
+Run the `down` command for the engine you started. The engines have separate Chroma volumes, and both stacks bind-mount the checkout's `data/` directory. Stop one stack before starting the other from the same checkout. Back up and restore Chroma separately if you switch engines and need the same index.
+
+Provide secrets through environment variables or optional read-only files in `secrets/`, such as `secrets/openai_api_key`. Keep `.env` and secret files out of the image. Use mode `600` for secret files and assign ownership to the host identity that maps to container UID `1001`.
 
 ## Deployment considerations
 

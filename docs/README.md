@@ -19,7 +19,7 @@
 | **Retrieval & models** | ![ChromaDB](https://img.shields.io/badge/ChromaDB-1.5%2B-FFDE2D?style=for-the-badge&logoColor=black) ![OpenAI](https://img.shields.io/badge/OpenAI-412991?style=for-the-badge&logo=openai&logoColor=white) ![Anthropic](https://img.shields.io/badge/Anthropic-191919?style=for-the-badge&logo=anthropic&logoColor=white) ![OpenRouter](https://img.shields.io/badge/OpenRouter-6566F1?style=for-the-badge&logoColor=white) |
 | **Observability** | ![OpenTelemetry](https://img.shields.io/badge/OpenTelemetry-1.30%2B-F5A800?style=for-the-badge&logo=opentelemetry&logoColor=white) ![Prometheus](https://img.shields.io/badge/Prometheus-0.26%2B-E6522C?style=for-the-badge&logo=prometheus&logoColor=white) ![Grafana](https://img.shields.io/badge/Grafana-F46800?style=for-the-badge&logoColor=white) |
 | **Async & messaging** | ![RabbitMQ](https://img.shields.io/badge/RabbitMQ-FF6600?style=for-the-badge&logo=rabbitmq&logoColor=white) ![Redis](https://img.shields.io/badge/Redis-DC382D?style=for-the-badge&logo=redis&logoColor=white) |
-| **Deployment** | ![Docker](https://img.shields.io/badge/Docker_Compose-2496ED?style=for-the-badge&logo=docker&logoColor=white) |
+| **Deployment** | Docker Compose or rootless Podman Compose |
 
 
 ---
@@ -106,6 +106,8 @@ python -m uvicorn src.api:app --reload
 ```
 
 Open `http://localhost:8000`, or use the API documentation at `http://localhost:8000/docs`. For a server-side document, call `POST /ingest`; then call `POST /query` with `{"question": "..."}`.
+
+To run the API, ingestion worker, RabbitMQ, Redis, and Chroma together, follow the [Docker or Podman Compose quickstart](deploy.md#local-compose).
 
 ## Configuration
 

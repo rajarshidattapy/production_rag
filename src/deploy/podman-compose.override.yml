@@ -1,0 +1,9 @@
+# Rootless Podman maps the invoking user to the image's non-root application user.
+x-podman:
+  in_pod: false
+
+services:
+  api:
+    userns_mode: "keep-id:uid=1001,gid=1001"
+  worker:
+    userns_mode: "keep-id:uid=1001,gid=1001"

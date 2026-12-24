@@ -17,8 +17,10 @@ This is a RAG (Retrieval-Augmented Generation) application: it ingests documents
 | `pyproject.toml` (pyproject.toml)                           | Python project metadata, tooling configuration, lint/test settings.                                                     |
 | `requirements.txt` (requirements.txt)                       | Python dependencies.                                                                                                    |
 | `setup.py` (setup.py) | Package/install definition and console entry points.                                                                    |
-| `src/deploy/Dockerfile`                                     | Container image build instructions for the API/worker.                                                                  |
-| `src/deploy/docker-compose.yml`                             | Local multi-service deployment: API, worker, RabbitMQ, Redis, and Chroma.                                      |
+| `src/deploy/Dockerfile`                                     | Shared Docker and Podman image build for the API and worker. |
+| `src/deploy/docker-compose.yml`                             | Shared Compose stack for the API, worker, RabbitMQ, Redis, and Chroma. |
+| `src/deploy/podman-compose.override.yml`                     | Rootless Podman UID/GID mapping for the API and worker bind mounts. |
+| `src/deploy/README.md`                                      | Container build context and deployment guide link. |
 | `.env`                        | Local runtime settings and secrets; do not commit/share it.                                                             |
 | `.env.example`        | Example environment configuration; see source settings for the full set.                                                              |
 | `.github`                  | GitHub automation: CI, Docker publishing, dependency updates, supply-chain checks.                                      |

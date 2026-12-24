@@ -1,7 +1,7 @@
 # syntax=docker/dockerfile:1
 
 # ── Stage 1: dependency installer ──────────────────────────────────────────
-FROM python:3.12-slim AS deps
+FROM docker.io/library/python:3.12-slim AS deps
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
@@ -13,7 +13,7 @@ COPY requirements.txt ./
 RUN pip install --no-cache-dir --prefix=/install/pkg -r requirements.txt
 
 # ── Stage 2: model cache ────────────────────────────────────────────────────
-FROM python:3.12-slim AS model-cache
+FROM docker.io/library/python:3.12-slim AS model-cache
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
@@ -26,7 +26,7 @@ COPY scripts/cache_models.py ./scripts/cache_models.py
 RUN python scripts/cache_models.py
 
 # ── Stage 3: production runtime ─────────────────────────────────────────────
-FROM python:3.12-slim AS runtime
+FROM docker.io/library/python:3.12-slim AS runtime
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
@@ -53,7 +53,8 @@ RUN apt-get update && apt-get upgrade -y \
     && python -m pip install --no-cache-dir --upgrade "pip>=26.2"
 
 # Run as a non-root user
-RUN useradd --create-home --shell /bin/bash --uid 1001 app \
+RUN groupadd --gid 1001 app \
+    && useradd --create-home --shell /bin/bash --uid 1001 --gid 1001 app \
     && chown -R app:app /app
 USER app
 

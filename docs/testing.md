@@ -17,3 +17,14 @@ Run tests with representative provider credentials only when a test explicitly n
 Install `pip install -e ".[deepeval]"` to exercise the real DeepEval metric with a stubbed judge; its optional-library tests skip when DeepEval is absent.
 
 The retrieval evaluation loads embedding models and may download model files. `--demo-fixture` is only for the repository sample corpus; use explicit `--dataset` and `--corpus` paths for a service tenant. The operational drill starts local services and uses temporary data and fake LLM and OTLP endpoints; it prints individual check results, so inspect the report rather than relying only on its process exit status. Run `python scripts/operational_drill.py --out drill-results.json` to retain the results. These checks can take substantially longer than the unit suite.
+
+## Container smoke check
+
+Start one engine using the [deployment guide](deploy.md#local-compose). Run these checks after the services start. If `RAG_API_KEY` is configured, send an `Authorization: Bearer` header to `/readyz`.
+
+```bash
+curl -fsS http://localhost:8000/healthz
+curl -fsS http://localhost:8000/readyz
+```
+
+Use the same Compose flags and files from startup with `ps` and `logs worker`. Verify that the API is healthy, Chroma, RabbitMQ and Redis are healthy, and the worker is consuming the ingest queue. The first image build downloads model weights.
