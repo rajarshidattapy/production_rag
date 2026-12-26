@@ -1173,13 +1173,29 @@ async def query(
         request_usage.reset(token)
 
 
+def _redact_sql_value(value: Any) -> Any:
+    """Redact strings in scalar and structured PostgreSQL results."""
+    if isinstance(value, str):
+        return _outgoing(value)
+    if isinstance(value, (list, tuple)):
+        return [_redact_sql_value(item) for item in value]
+    if isinstance(value, dict):
+        return {_redact_sql_value(key): _redact_sql_value(item) for key, item in value.items()}
+    return value
+
+
 @app.post("/query/sql", response_model=SQLQueryResponse, dependencies=[_auth])
 async def query_sql(request: SQLQueryRequest) -> SQLQueryResponse:
     """Query the explicitly configured shared read-only database."""
-    from src.text2sql import SQLQueryError, query_database
-
     if not _RAG_API_KEY:
         raise HTTPException(status_code=503, detail="Database queries require an API key.")
+    try:
+        from src.text2sql import SQLQueryError, query_database
+    except ImportError as exc:
+        raise HTTPException(
+            status_code=503, detail="Text-to-SQL dependencies are unavailable."
+        ) from exc
+
     audit.note(question_chars=len(request.question))
     try:
         result = await asyncio.wait_for(query_database(request.question), _query_timeout())
@@ -1195,6 +1211,8 @@ async def query_sql(request: SQLQueryRequest) -> SQLQueryResponse:
     audit.note(
         sql_sha256=hashlib.sha256(result["sql"].encode()).hexdigest(), rows=len(result["rows"])
     )
+    if _settings.redact_answers:
+        result = _redact_sql_value(result)
     return SQLQueryResponse(**result)
 
 

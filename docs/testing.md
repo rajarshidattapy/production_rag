@@ -2,6 +2,8 @@
 
 ## Fast feedback
 
+Install `python -m pip install -e ".[sql]"` before running the full suite or `pytest -q tests/test_text2sql.py`. The SQL tests use a stub PostgreSQL connection and verify authentication and redaction through the HTTP route.
+
 ```bash
 pytest -q
 pytest -q tests/test_evaluation.py

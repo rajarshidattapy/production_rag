@@ -8,6 +8,18 @@ docker compose -f src/deploy/docker-compose.yml up --build
 
 The deployment definition runs the API, ingestion worker, RabbitMQ, Redis, and supporting services. Provide secrets through environment variables or mounted secret files; never bake `.env` into an image.
 
+## Text-to-SQL installation
+
+For a production Python install, provide a C compiler, Python development headers, and PostgreSQL client development headers with `pg_config`. Install `python -m pip install -e ".[sql-system]"` to build Psycopg against system libraries. The local development extra bundles the PostgreSQL client libraries. [Psycopg installation guide](https://www.psycopg.org/psycopg3/docs/basic/install.html)
+
+For a container with SQL support, build the application image with the optional system-linked driver.
+
+```bash
+docker build --build-arg INSTALL_SQL=true -f src/deploy/Dockerfile -t rag-sql .
+```
+
+Supply the [Text-to-SQL settings](security.md) to the resulting container at runtime.
+
 ## Deployment considerations
 
 The checked-in Compose configuration is a local starting point. It publishes the API on port 8000, uses local broker credentials, and does not configure TLS. Before exposing it, change broker credentials, protect the API, put HTTPS in front of it, restrict network access, and test backups and restoration. Size the host using measurements from your workload; the API and worker can load separate models.

@@ -23,7 +23,7 @@ def validate_sql(sql: str, tables: set[str]) -> str:
     """Accept one SELECT over explicitly allowed, schema-qualified relations."""
     try:
         statements = sqlglot.parse(sql, read="postgres")
-    except sqlglot.errors.ParseError as exc:
+    except sqlglot.errors.SqlglotError as exc:
         raise SQLQueryError("Generated SQL could not be parsed.") from exc
     if len(statements) != 1 or not isinstance(statements[0], exp.Select):
         raise SQLQueryError("Only one SELECT statement is allowed.")
@@ -91,6 +91,7 @@ async def query_database(question: str) -> dict[str, Any]:
             await cur.execute("SET LOCAL statement_timeout = '5s'")
             await cur.execute("SET LOCAL lock_timeout = '1s'")
             await cur.execute(f"SELECT * FROM ({sql}) AS bounded_result LIMIT 101")
+            assert cur.description is not None
             columns = [column.name for column in cur.description]
             rows = await cur.fetchall()
     return {"sql": sql, "columns": columns, "rows": rows[:100], "truncated": len(rows) > 100}

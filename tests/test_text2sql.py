@@ -1,8 +1,10 @@
 """Validation and API boundaries for the database query path."""
 
+import sys
 from unittest.mock import AsyncMock
 
 import pytest
+from fastapi.testclient import TestClient
 
 from src.text2sql import SQLQueryError, validate_sql
 
@@ -80,35 +82,60 @@ async def test_database_query_sets_read_only_limits(monkeypatch):
     assert len(result["rows"]) == 100 and result["truncated"]
 
 
-@pytest.mark.asyncio
-async def test_endpoint_requires_api_key_configuration(monkeypatch):
-    from fastapi import HTTPException
+def test_unterminated_string_is_a_validation_error():
+    with pytest.raises(SQLQueryError, match="could not be parsed"):
+        validate_sql("SELECT 'unfinished FROM reporting.sales", {"reporting.sales"})
 
+
+def test_endpoint_requires_api_key_configuration(monkeypatch):
     from src import api
 
     monkeypatch.setattr(api, "_RAG_API_KEY", "")
-    with pytest.raises(HTTPException) as exc:
-        await api.query_sql(api.SQLQueryRequest(question="Sales?"))
-    assert exc.value.status_code == 503
+    response = TestClient(api.app).post("/query/sql", json={"question": "Sales?"})
+    assert response.status_code == 503
 
 
-@pytest.mark.asyncio
-async def test_endpoint_returns_database_evidence(monkeypatch):
+def test_endpoint_without_sql_extra_returns_unavailable(monkeypatch):
+    from src import api
+
+    monkeypatch.setattr(api, "_RAG_API_KEY", "configured")
+    monkeypatch.setitem(sys.modules, "src.text2sql", None)
+    response = TestClient(api.app).post(
+        "/query/sql", json={"question": "Sales?"}, headers={"Authorization": "Bearer configured"}
+    )
+    assert response.status_code == 503
+
+
+def test_endpoint_authenticates_before_querying_and_redacts_results(monkeypatch):
     from src import api, text2sql
 
     monkeypatch.setattr(api, "_RAG_API_KEY", "configured")
-    monkeypatch.setattr(
-        text2sql,
-        "query_database",
-        AsyncMock(
-            return_value={
-                "sql": "SELECT count(*) FROM reporting.sales",
-                "columns": ["count"],
-                "rows": [(3,)],
-                "truncated": False,
-            }
-        ),
+    monkeypatch.setattr(api._settings, "redact_answers", True)
+    email = "person@example.com"
+    query = AsyncMock(
+        return_value={
+            "sql": "SELECT count(*) FROM reporting.sales",
+            "columns": ["count", "email", "details"],
+            "rows": [(3, email, {"contacts": [email]})],
+            "truncated": False,
+        }
     )
-    response = await api.query_sql(api.SQLQueryRequest(question="How many sales?"))
-    assert response.rows == [[3]]
-    assert response.sql.startswith("SELECT")
+    monkeypatch.setattr(text2sql, "query_database", query)
+    client = TestClient(api.app)
+    body = {"question": "How many sales?"}
+
+    assert client.post("/query/sql", json=body).status_code == 401
+    assert (
+        client.post(
+            "/query/sql", json=body, headers={"Authorization": "Bearer invalid"}
+        ).status_code
+        == 403
+    )
+    query.assert_not_awaited()
+
+    response = client.post("/query/sql", json=body, headers={"Authorization": "Bearer configured"})
+    assert response.status_code == 200
+    assert email not in response.text
+    assert response.json()["rows"][0][0] == 3
+    assert response.json()["sql"].startswith("SELECT")
+    query.assert_awaited_once_with(body["question"])
