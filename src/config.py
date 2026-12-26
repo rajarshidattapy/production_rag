@@ -55,7 +55,9 @@ class Settings(BaseSettings):
     kafka_consumer_group: str = "rag-ingest"
     kafka_timeout_seconds: float = Field(default=10.0, gt=0)
     # Extra librdkafka settings as JSON, e.g. {"security.protocol": "SASL_SSL", ...}.
-    kafka_client_config: dict[str, str] = Field(default_factory=dict, repr=False)
+    kafka_client_config: dict[str, str | bool | int | float] = Field(
+        default_factory=dict, repr=False
+    )
 
     # ---------- Chunking ----------
     chunk_size: int = 800

@@ -119,6 +119,8 @@ PDFs are chunked one page at a time, and each chunk records its `page` (the phys
 
 ### Background indexing
 
+See the [file map](files.md), [security guide](security.md), and [test guide](testing.md) for the ingestion components, worker checks, and Kafka tests.
+
 Attaching PDFs or choosing a folder under **Server folder** in the UI starts a background job, shown live in the sidebar. Indexing carries on if the tab is closed, and the result is written into the chat that started it.
 
 - **Streaming:** Files are processed one at a time and stored in batches of 256 chunks, so the collection's text is never all in memory at once. The vector index still grows with the collection. Text is searchable as soon as its batch is stored, including while the job is running.
@@ -126,8 +128,9 @@ Attaching PDFs or choosing a folder under **Server folder** in the UI starts a b
 - **Cancel:** Stops after the current batch, which can take about a minute on a CPU. Text already indexed stays searchable.
 - **Run again:** Available on a cancelled, failed, or interrupted job. Chunks already stored are skipped, so it resumes rather than re-embedding everything. It reads every file again to find what's missing.
 - **Restarts:** A graceful shutdown waits for the current batch, so a container manager's stop timeout may end it first, which counts as a crash. After a restart or crash the job is reported as `interrupted`. A crash loses at most the chunks still waiting for their batch, and **Run again** restores them. With the Kafka queue, an interrupted or waiting job runs again by itself once a server is back.
-- **Queue:** Jobs run one at a time, in order, because indexing is CPU-bound. Questions keep working meanwhile. By default (`RAG_INGEST_QUEUE=local`) each server process has its own queue and waiting jobs are lost on restart. With `RAG_INGEST_QUEUE=kafka`, jobs wait on a single-partition Kafka topic: they survive restarts, replicas share one queue, and only one replica runs jobs at a time. The app creates the topic if it is missing and refuses to start on a topic with more than one partition. Locally, run `docker compose --profile kafka up`.
+- **Queue:** Jobs run one at a time, in order, because indexing is CPU-bound. Questions keep working meanwhile. By default (`RAG_INGEST_QUEUE=local`) each server process has its own queue and waiting jobs are lost on restart. With `RAG_INGEST_QUEUE=kafka`, jobs wait on a single-partition Kafka topic: they survive restarts, replicas share one queue, and only one replica runs jobs at a time. The app creates the topic if it is missing and refuses to start on a topic with more than one partition. Locally, run [the Kafka Compose profile](deploy.md#kafka-ingest). Kafka replicas must share a writable `RAG_DATA_DIR` with working file locks and atomic replacement for job status and cancellation.
 - **Uploads:** Files go to the server one at a time before the job starts, so keep the tab open until the job appears. For a very large collection, put the files on the server and use **Server folder**. The path must be inside `RAG_DATA_DIR`.
+- **Delivery failures:** Kafka submission returns `503` when the request can safely reject the job. If a worker has already picked it up or the server cannot safely reject it, the API returns `202` and a job ID to poll. A job rejected with `503` cannot start on late delivery. Kafka client settings accept JSON strings, numbers, and booleans. See the [ingest API guide](api.md) and [deployment guide](deploy.md).
 - **Visibility:** A job started while signed in belongs to that user, and so do the documents it adds. `GET /ingest/jobs` lists only your own jobs, and other users get `404` for them.
 
 Measured on one CPU machine with PyTorch limited to one thread (the default), 2,000 text files, 8,000 chunks, and the real embedding model, against the previous load-everything-first code:
@@ -826,7 +829,7 @@ The drill uses real API and Chroma server processes on loopback, a local fake LL
 
 4. **Timed-out work can keep running.** After a 504, a self-healing or retrieval worker thread continues until its own LLM client timeout ends it, so sustained timeouts can tie up worker threads.
 5. **BM25 staleness is detected by chunk count**, so a same-count replacement ingested through another replica goes unnoticed.
-6. **Async job status needs a shared disk** to be visible across replicas. Two replicas sharing one could also mislabel a job still running on the other as `interrupted`.
+6. **Async job status needs a shared disk** to be visible across replicas. In local queue mode, a replica may label another process's running job as `interrupted`. Kafka replicas coordinate through the shared status file.
 
 **Observability**
 
@@ -836,7 +839,7 @@ The drill uses real API and Chroma server processes on loopback, a local fake LL
 **Background indexing**
 
 - **Run again reads every file.** It skips embedding stored chunks, but loading and chunking a large collection again still takes time.
-- **Each replica has its own job queue** unless `RAG_INGEST_QUEUE=kafka`, so jobs on different replicas run at the same time. Cancelling only works on the replica that queued the job, and with Kafka only if that replica is also the one running it.
+- **Each replica has its own job queue** unless `RAG_INGEST_QUEUE=kafka`, so jobs on different replicas run at the same time. Cancel a running job on the replica running it. Cancel a waiting job on the replica that queued it in local mode, or on any replica in Kafka mode with shared job status.
 - **Scanned PDFs are not indexed.** They are reported as having no extractable text; there is no OCR.
 
 **Accounts**

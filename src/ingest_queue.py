@@ -12,7 +12,7 @@ import json
 import logging
 import threading
 from collections.abc import Callable
-from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor, TimeoutError
 from typing import Any, Protocol
 
 logger = logging.getLogger(__name__)
@@ -45,18 +45,38 @@ class LocalIngestQueue:
     def __init__(self, run: JobRunner) -> None:
         self._run = run
         self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="rag-ingest")
+        self._drained: Future[None] | None = None
+        self._lock = threading.Lock()
 
     def start(self) -> None:
-        pass
+        with self._lock:
+            if self._drained is None:
+                return
+            if not self._drained.done():
+                raise QueueUnavailableError("The previous local ingest worker is still stopping.")
+            self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="rag-ingest")
+            self._drained = None
 
     def submit(self, job: dict[str, Any]) -> None:
-        self._executor.submit(self._run, job)
+        with self._lock:
+            if self._drained is not None:
+                raise QueueUnavailableError("The local ingest worker is stopping.")
+            self._executor.submit(self._run, job)
 
     def ping(self) -> None:
         pass
 
-    def close(self, timeout: float) -> None:
-        pass  # running jobs were told to stop; the thread exits with them
+    def close(self, timeout: float | None) -> None:
+        with self._lock:
+            if self._drained is None:
+                # The API has signalled shutdown. Let the runner mark each queued job interrupted.
+                self._drained = self._executor.submit(lambda: None)
+                self._executor.shutdown(wait=False)
+            drained = self._drained
+        try:
+            drained.result(timeout=timeout)
+        except TimeoutError:
+            logger.warning("Local ingest worker is still stopping.")
 
 
 class KafkaIngestQueue:
@@ -77,7 +97,7 @@ class KafkaIngestQueue:
         topic: str,
         group_id: str,
         timeout_seconds: float,
-        client_config: dict[str, str] | None = None,
+        client_config: dict[str, str | bool | int | float] | None = None,
         producer: Any = None,
         consumer: Any = None,
     ) -> None:
@@ -88,7 +108,10 @@ class KafkaIngestQueue:
             "bootstrap.servers": bootstrap_servers,
             # An auto-created topic gets the broker's default partition count; see _ensure_topic.
             "allow.auto.create.topics": False,
-            **(client_config or {}),
+            **{
+                key: str(value).lower() if isinstance(value, bool) else str(value)
+                for key, value in (client_config or {}).items()
+            },
         }
         self._producer_config = {
             **common,
@@ -170,25 +193,27 @@ class KafkaIngestQueue:
 
     def submit(self, job: dict[str, Any]) -> None:
         """Return once the broker has stored the job, or raise ``QueueUnavailableError``."""
-        errors: list[Any] = []
+        reports: list[Any] = []
 
         def delivered(err: Any, _msg: Any) -> None:
-            if err is not None:
-                errors.append(err)
+            reports.append(err)
 
-        producer = self._get_producer()
         try:
+            producer = self._get_producer()
             producer.produce(
                 self._topic,
                 key=job["job_id"].encode(),
                 value=json.dumps(job).encode(),
                 on_delivery=delivered,
             )
-            remaining = producer.flush(self._timeout)
+            producer.flush(self._timeout)
         except Exception as exc:
             raise QueueUnavailableError(str(exc)) from exc
-        if errors or remaining:
-            raise QueueUnavailableError(str(errors[0]) if errors else "delivery timed out")
+        # flush counts the entire producer queue. Only this submission's report can confirm it.
+        if not reports:
+            raise QueueUnavailableError("delivery was not confirmed before the timeout")
+        if reports[0] is not None:
+            raise QueueUnavailableError(str(reports[0]))
 
     def ping(self) -> None:
         metadata = self._get_producer().list_topics(self._topic, timeout=self._timeout)
@@ -258,14 +283,15 @@ class KafkaIngestQueue:
         except Exception:
             logger.exception("Ingest job at offset %s raised", msg.offset())
             status = "failed"
-        if status in _REQUEUE_STATUSES:
-            return  # not committed: delivered again after the restart
-        self._consumer.commit(message=msg, asynchronous=False)
         from confluent_kafka import TopicPartition
 
+        retry = status in _REQUEUE_STATUSES
+        if not retry:
+            self._consumer.commit(message=msg, asynchronous=False)
         try:
-            # _hold may have moved the position back to this job; don't run it twice.
-            self._consumer.seek(TopicPartition(msg.topic(), msg.partition(), msg.offset() + 1))
+            # Revisit uncommitted work, or skip past a job that _hold put back.
+            offset = msg.offset() if retry else msg.offset() + 1
+            self._consumer.seek(TopicPartition(msg.topic(), msg.partition(), offset))
         except Exception:
             logger.debug("Partition no longer assigned after job finished", exc_info=True)
 

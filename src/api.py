@@ -19,7 +19,7 @@ import threading
 import time
 import uuid
 from collections import OrderedDict
-from collections.abc import AsyncGenerator, AsyncIterator
+from collections.abc import AsyncGenerator, AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, Literal
@@ -27,6 +27,7 @@ from typing import Any, Literal
 from fastapi import Cookie, Depends, FastAPI, Header, HTTPException, Query, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, StreamingResponse
+from filelock import FileLock
 from prometheus_client import (
     CONTENT_TYPE_LATEST,
     CollectorRegistry,
@@ -35,14 +36,14 @@ from prometheus_client import (
     ProcessCollector,
     generate_latest,
 )
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, StrictBool, ValidationError
 from starlette.middleware.base import BaseHTTPMiddleware
 
 from src.chat.store import AccountLockedError, ChatStore, User, UsernameTakenError
 from src.config import settings as _settings
 from src.generation.citations import CitationFormatter
 from src.healing.metrics import HEALING_REGISTRY
-from src.ingest_queue import QueueUnavailableError, build_ingest_queue
+from src.ingest_queue import LocalIngestQueue, QueueUnavailableError, build_ingest_queue
 from src.ingestion import screening
 from src.pipeline import SHARED_OWNER, IngestProgress, RAGPipeline, retrieval_owners
 from src.retrieval.vector_store import VectorStoreUnavailableError
@@ -121,8 +122,12 @@ async def _lifespan(_app: FastAPI) -> AsyncIterator[None]:
     # The server accepts no request until this returns.
     if _settings.warm_up_on_start:
         await asyncio.to_thread(_warm_up)
-    _ingest_shutting_down.clear()
-    _ingest_queue.start()
+    if isinstance(_ingest_queue, LocalIngestQueue):
+        _ingest_queue.start()
+        _ingest_shutting_down.clear()
+    else:
+        _ingest_shutting_down.clear()
+        _ingest_queue.start()
     try:
         yield
     finally:
@@ -763,7 +768,6 @@ _ingest_jobs_shut_down: set[str] = set()
 _ingest_shutting_down = threading.Event()
 # Identifies this process, so a job left unfinished by a previous one can be recognised.
 _INSTANCE_ID = uuid.uuid4().hex
-_ingest_jobs_file_lock = threading.Lock()
 _ingest_jobs_lock = threading.RLock()
 # Rewriting the status file on every batch would add up on a long job.
 _INGEST_PROGRESS_SAVE_SECONDS = 2.0
@@ -780,54 +784,92 @@ def _ingest_jobs_path() -> Path:
     return Path(_settings.data_dir) / "ingest_jobs.json"
 
 
-def _read_persisted_ingest_jobs() -> dict[str, dict[str, Any]]:
+def _read_persisted_ingest_jobs(*, strict: bool = False) -> dict[str, dict[str, Any]]:
     try:
         with open(_ingest_jobs_path(), encoding="utf-8") as f:
             jobs = json.load(f)
-    except (OSError, ValueError):
+        if not isinstance(jobs, dict):
+            raise ValueError("Expected a JSON object for ingest job status.")
+        return jobs
+    except FileNotFoundError:
         return {}
-    return jobs if isinstance(jobs, dict) else {}
+    except (OSError, ValueError) as exc:
+        if strict:
+            raise OSError("Could not read shared ingest job status.") from exc
+        return {}
 
 
-def _persist_ingest_job(job_id: str, record: dict[str, Any]) -> None:
-    """Save job status so it survives a restart. Best effort: never fails the job itself."""
+def _update_persisted_ingest_job(
+    job_id: str, update: Callable[[dict[str, Any] | None], dict[str, Any] | None]
+) -> dict[str, Any] | None:
+    """Apply a patch to the latest record while excluding other writers."""
     path = _ingest_jobs_path()
     tmp = path.with_name(f"{path.name}.{_INSTANCE_ID}.tmp")
-    try:
-        with _ingest_jobs_file_lock:
-            jobs = _read_persisted_ingest_jobs()
-            jobs.pop(job_id, None)
-            jobs[job_id] = record
-            for old_id in list(jobs)[: max(0, len(jobs) - _INGEST_JOBS_MAX)]:
-                del jobs[old_id]
-            path.parent.mkdir(parents=True, exist_ok=True)
-            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-            with os.fdopen(fd, "w", encoding="utf-8") as f:
-                json.dump(jobs, f)
-            os.replace(tmp, path)
-    except OSError as exc:
-        logger.warning("Could not save ingest job status: %s", exc)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    # Use a separate lock file because os.replace changes the identity of the status file.
+    with FileLock(path.with_suffix(".lock"), timeout=5, mode=0o600):
+        jobs = _read_persisted_ingest_jobs(strict=_settings.ingest_queue == "kafka")
+        previous = jobs.get(job_id)
+        fields = update(previous)
+        if fields is None:
+            return None
+        jobs.pop(job_id, None)
+        record = {**(previous or {}), **fields}
+        jobs[job_id] = record
+        finished = [
+            old_id
+            for old_id, old_job in jobs.items()
+            if old_job.get("status") not in _UNFINISHED_JOB_STATUSES
+        ]
+        for old_id in finished[: max(0, len(finished) - _INGEST_JOBS_MAX)]:
+            del jobs[old_id]
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(jobs, f)
+        os.replace(tmp, path)
+    return record
+
+
+def _remember_ingest_job(job_id: str, record: dict[str, Any]) -> None:
+    with _ingest_jobs_lock:
+        _ingest_jobs[job_id] = record
+        _ingest_jobs.move_to_end(job_id)
+        while len(_ingest_jobs) > _INGEST_JOBS_MAX:
+            _ingest_jobs.popitem(last=False)
 
 
 def _record_ingest_job(job_id: str, *, persist: bool = True, **fields: Any) -> None:
     with _ingest_jobs_lock:
-        _ingest_jobs[job_id] = {**_ingest_jobs.get(job_id, {}), **fields, "owner": _INSTANCE_ID}
-        _ingest_jobs.move_to_end(job_id)
-        while len(_ingest_jobs) > _INGEST_JOBS_MAX:
-            _ingest_jobs.popitem(last=False)
-        record = dict(_ingest_jobs[job_id])
-    if persist:
-        _persist_ingest_job(job_id, record)
+        previous = _ingest_jobs.get(job_id, {})
+        fields["owner"] = _INSTANCE_ID
+        record = {**previous, **fields}
+        if persist:
+            if "chat_files" in previous:
+                fields.setdefault("chat_files", previous["chat_files"])
+            try:
+                saved = _update_persisted_ingest_job(
+                    job_id, lambda job: {**(job or previous), **fields}
+                )
+                if saved is not None:
+                    record = {**record, **saved}
+            except OSError as exc:
+                if _settings.ingest_queue == "kafka":
+                    raise
+                logger.warning("Could not save ingest job status: %s", exc)
+        _remember_ingest_job(job_id, record)
 
 
 def _latest_ingest_job(
     in_memory: dict[str, Any] | None, persisted: dict[str, Any] | None
 ) -> dict[str, Any] | None:
-    """Pick the more current record. With Kafka, a job queued here may run on another replica,
-    which leaves this process's copy at "pending" and reports through the status file."""
     if in_memory is None or persisted is None:
         return in_memory or persisted
-    if _settings.ingest_queue == "kafka" and in_memory.get("status") == "pending":
+    if _settings.ingest_queue == "kafka":
+        if (
+            persisted.get("owner") == _INSTANCE_ID
+            and in_memory.get("status") == persisted.get("status") == "running"
+        ):
+            return {**in_memory, "cancel_requested": persisted.get("cancel_requested", False)}
         return persisted
     return in_memory
 
@@ -835,7 +877,7 @@ def _latest_ingest_job(
 def _find_ingest_job(job_id: str) -> dict[str, Any] | None:
     with _ingest_jobs_lock:
         job = _ingest_jobs.get(job_id)
-    if job is not None and (_settings.ingest_queue == "local" or job.get("status") != "pending"):
+    if job is not None and _settings.ingest_queue == "local":
         return job
     return _latest_ingest_job(job, _read_persisted_ingest_jobs().get(job_id))
 
@@ -942,6 +984,7 @@ def _run_ingest_job(job_id: str, source_path: Path, reset: bool, owner: str | No
         _record_ingest_job(job_id, status="running")
         pipeline = get_pipeline()
         if reset:
+            _refuse_reset_unless_allowed(reset)
             pipeline.reset()
         chunks_ingested = pipeline.ingest(
             source_path, on_progress=on_progress, should_stop=stop.is_set, owner=owner
@@ -960,38 +1003,104 @@ def _run_ingest_job(job_id: str, source_path: Path, reset: bool, owner: str | No
     except Exception as exc:
         logger.warning("Ingest job %s failed: %s", job_id, exc)
         _note_ingest_result_in_chat(job_id, "failed", latest)
-        _record_ingest_job(job_id, status="failed", error=str(exc), **_progress_fields(latest))
+        error = str(exc.detail) if isinstance(exc, HTTPException) else str(exc)
+        _record_ingest_job(job_id, status="failed", error=error, **_progress_fields(latest))
         return "failed"
     finally:
         _active_ingest_jobs.pop(job_id, None)
         _ingest_jobs_shut_down.discard(job_id)
 
 
+class _QueuedIngestRecord(BaseModel):
+    source: str
+    user_id: str | None = None
+    chat_id: str | None = None
+    label: str | None = None
+    created_at: float | None = None
+    replaces_chat_files: list[str] | None = None
+
+
+class _QueuedIngestJob(BaseModel):
+    job_id: str
+    reset: StrictBool
+    record: _QueuedIngestRecord
+    requires_job_record: StrictBool = False
+
+
 def _run_queued_ingest_job(message: dict[str, Any]) -> str:
-    job_id = message["job_id"]
-    with _ingest_jobs_lock:
-        known = job_id in _ingest_jobs
-    if not known:
-        # Picked up after a restart or from another replica: restore who it belongs to and
-        # where it reports, plus any progress the status file has, before it records anything.
-        _record_ingest_job(
-            job_id, persist=False, **{**message["record"], **(_find_ingest_job(job_id) or {})}
-        )
-    source = message["record"]["source"]
     try:
-        source_path = _resolve_ingest_source(source)
-    except HTTPException as exc:  # the file went away while the job waited
-        _record_ingest_job(job_id, status="failed", error=str(exc.detail))
-        _active_ingest_jobs.pop(job_id, None)
+        job = _QueuedIngestJob.model_validate(message)
+    except ValidationError:
+        logger.warning("Discarding malformed queued ingest job")
+        job_id = message.get("job_id") if isinstance(message, dict) else None
+        if isinstance(job_id, str):
+            try:
+                _update_persisted_ingest_job(
+                    job_id,
+                    lambda record: (
+                        {"status": "failed", "error": "Invalid queued ingest job."}
+                        if record and record.get("status") == "pending"
+                        else None
+                    ),
+                )
+            except OSError:
+                logger.exception("Could not record malformed ingest job %s", job_id)
+                return "interrupted"
         return "failed"
-    status = _run_ingest_job(
-        job_id, source_path, message["reset"], message["record"].get("user_id")
-    )
-    if status == "interrupted" and _settings.ingest_queue == "kafka":
-        # Left on the topic, so it runs again once a server is back. Offering "Run again"
-        # as well would index it twice.
-        _record_ingest_job(job_id, status="pending")
-    return status
+
+    job_id = job.job_id
+    kafka = _settings.ingest_queue == "kafka"
+    record = job.record.model_dump()
+    try:
+        if _ingest_shutting_down.is_set():
+            if not kafka:
+                _record_ingest_job(job_id, status="interrupted")
+                _active_ingest_jobs.pop(job_id, None)
+                _ingest_jobs_shut_down.discard(job_id)
+            return "interrupted"
+
+        if kafka:
+
+            def claim(saved: dict[str, Any] | None) -> dict[str, Any] | None:
+                if saved is None and job.requires_job_record:
+                    return None
+                if saved is not None and saved.get("status") not in _UNFINISHED_JOB_STATUSES:
+                    return None
+                return {
+                    **(saved or record),
+                    "status": "running",
+                    "owner": _INSTANCE_ID,
+                    "delivery_observed": True,
+                }
+
+            # A publisher rejecting an unconfirmed delivery and a consumer claiming it both
+            # take this lock. A rejected or already finished job can be committed without running.
+            claimed = _update_persisted_ingest_job(job_id, claim)
+            if claimed is None:
+                return "failed"
+            _remember_ingest_job(job_id, claimed)
+            record = claimed
+        else:
+            _remember_ingest_job(job_id, _find_ingest_job(job_id) or record)
+
+        try:
+            _refuse_reset_unless_allowed(job.reset)
+            source_path = _resolve_ingest_source(record["source"])
+        except HTTPException as exc:
+            _note_ingest_result_in_chat(job_id, "failed", IngestProgress())
+            _record_ingest_job(job_id, status="failed", error=str(exc.detail))
+            _active_ingest_jobs.pop(job_id, None)
+            _ingest_jobs_shut_down.discard(job_id)
+            return "failed"
+        status = _run_ingest_job(job_id, source_path, job.reset, record.get("user_id"))
+        if status == "interrupted" and kafka:
+            # Leave the offset uncommitted and show the job as waiting for redelivery.
+            _record_ingest_job(job_id, status="pending")
+        return status
+    except OSError:
+        logger.exception("Could not update shared status for ingest job %s", job_id)
+        _ingest_shutting_down.wait(0.5)
+        return "interrupted"
 
 
 # One at a time, in order: indexing is CPU-bound, so parallel jobs would only slow each other,
@@ -1002,15 +1111,42 @@ _ingest_queue = build_ingest_queue(_settings, _run_queued_ingest_job)
 def _enqueue_ingest_job(source_path: Path, reset: bool = False, **fields: Any) -> str:
     job_id = str(uuid.uuid4())
     record = {"status": "pending", "source": str(source_path), "created_at": time.time(), **fields}
-    _record_ingest_job(job_id, **record)
+    kafka = _settings.ingest_queue == "kafka"
+    unavailable = "The job queue is unavailable. Try again shortly."
     try:
-        _ingest_queue.submit({"job_id": job_id, "reset": reset, "record": record})
+        _record_ingest_job(job_id, **record)
+    except OSError as exc:
+        logger.warning("Could not save new ingest job %s: %s", job_id, exc)
+        raise HTTPException(status_code=503, detail=unavailable) from exc
+    try:
+        _ingest_queue.submit(
+            {"job_id": job_id, "reset": reset, "record": record, "requires_job_record": kafka}
+        )
     except QueueUnavailableError as exc:
-        logger.warning("Could not queue ingest job %s: %s", job_id, exc)
-        _record_ingest_job(job_id, status="failed", error="The job queue is unavailable.")
-        raise HTTPException(
-            status_code=503, detail="The job queue is unavailable. Try again shortly."
-        ) from exc
+        logger.warning("Could not confirm ingest job %s: %s", job_id, exc)
+        failure = {"status": "failed", "error": "The job queue is unavailable."}
+        if kafka:
+            try:
+                rejected = _update_persisted_ingest_job(
+                    job_id,
+                    lambda saved: (
+                        failure
+                        if saved
+                        and saved.get("status") == "pending"
+                        and not saved.get("delivery_observed")
+                        else None
+                    ),
+                )
+            except OSError:
+                logger.exception("Could not reconcile delivery of ingest job %s", job_id)
+                return job_id
+            if rejected is None:
+                # A consumer may already have the job. Let callers track its actual outcome.
+                return job_id
+            _remember_ingest_job(job_id, rejected)
+        else:
+            _record_ingest_job(job_id, status="failed", error=failure["error"])
+        raise HTTPException(status_code=503, detail=unavailable) from exc
     return job_id
 
 
@@ -1097,7 +1233,23 @@ def cancel_ingest_job(
     if not _can_cancel_here(job_id, job):
         raise HTTPException(status_code=409, detail="This job is not running on this server.")
     # A waiting job checks the request when its turn comes, wherever it runs.
-    _record_ingest_job(job_id, cancel_requested=True)
+    if _settings.ingest_queue == "kafka":
+        try:
+            updated = _update_persisted_ingest_job(
+                job_id,
+                lambda saved: (
+                    {"cancel_requested": True}
+                    if saved and _can_cancel_here(job_id, saved)
+                    else None
+                ),
+            )
+        except OSError as exc:
+            raise HTTPException(status_code=503, detail="Could not save the cancellation.") from exc
+        if updated is None:
+            raise HTTPException(status_code=409, detail="This job is not running on this server.")
+        job = updated
+    else:
+        _record_ingest_job(job_id, cancel_requested=True)
     stop = _active_ingest_jobs.get(job_id)
     if stop is not None:
         stop.set()

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import sys
+from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
@@ -59,19 +60,21 @@ def fresh_login_limits() -> None:
 
 
 @pytest.fixture(autouse=True)
-def local_ingest_queue(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Never reach a real Kafka broker from a developer's .env, and undo an earlier shutdown."""
+def local_ingest_queue(
+    isolate_chroma_path: None, monkeypatch: pytest.MonkeyPatch
+) -> Iterator[None]:
+    """Keep async ingest work inside the test that submitted it."""
+    from src import api
     from src.config import settings
+    from src.ingest_queue import LocalIngestQueue
 
     monkeypatch.setattr(settings, "ingest_queue", "local")
-    api = sys.modules.get("src.api")
-    if api is not None:
-        from src.ingest_queue import LocalIngestQueue
-
-        if not isinstance(api._ingest_queue, LocalIngestQueue):
-            monkeypatch.setattr(api, "_ingest_queue", LocalIngestQueue(api._run_queued_ingest_job))
-        # A test client used as a context manager runs the shutdown hook when it exits.
-        api._ingest_shutting_down.clear()
+    queue = LocalIngestQueue(api._run_queued_ingest_job)
+    monkeypatch.setattr(api, "_ingest_queue", queue)
+    api._ingest_shutting_down.clear()
+    yield
+    api._interrupt_active_ingest_jobs()
+    queue.close(None)
 
 
 @pytest.fixture(autouse=True)

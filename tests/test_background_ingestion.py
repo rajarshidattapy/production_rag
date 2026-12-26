@@ -380,20 +380,20 @@ class TestJobLifecycle:
         self, corpus: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         saves: list[str] = []
-        real = api_app._persist_ingest_job
+        real = api_app._update_persisted_ingest_job
 
-        def counting(job_id: str, record: dict[str, Any]) -> None:
-            real(job_id, record)
-            saves.append(record["status"])
+        def counting(
+            job_id: str, update: Callable[[dict[str, Any] | None], dict[str, Any] | None]
+        ) -> dict[str, Any] | None:
+            record = real(job_id, update)
+            if record is not None:
+                saves.append(record["status"])
+            return record
 
-        monkeypatch.setattr(api_app, "_persist_ingest_job", counting)
+        monkeypatch.setattr(api_app, "_update_persisted_ingest_job", counting)
         client = TestClient(api_app.app)
         job_id = _start(client, corpus)
         _wait(client, job_id)
-        # The status is visible in memory a moment before it reaches the disk.
-        deadline = time.monotonic() + 10
-        while saves[-1] != "completed" and time.monotonic() < deadline:
-            time.sleep(0.01)
         assert saves[-1] == "completed"
         assert len(saves) <= 5
         assert json.loads(api_app._ingest_jobs_path().read_text())[job_id]["status"] == "completed"
