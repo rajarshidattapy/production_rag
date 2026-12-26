@@ -272,7 +272,7 @@ request('/auth/me',{headers:headers()}).then(signedIn).catch(error=>showAuth(err
       const backend = {chroma: 'ChromaDB', pgvector: 'pgvector'}[job.vector_backend];
       const label = job.label || 'Documents';
       nodes.push(jobNode({
-        label: backend ? `${label} ? ${backend}` : label, text: jobStatusText(job), error: job.status === 'failed',
+        label: backend ? `${label} · ${backend}` : label, text: jobStatusText(job), error: job.status === 'failed',
         percent: active ? (total ? Math.round(100 * (job.files_done || 0) / total) : null) : undefined,
         failures: job.failures, failed: job.files_failed,
         actions: [...(active && !job.cancel_requested ? [['Cancel', jobAction(job, 'cancel')]] : []), ...(resumable ? [['Run again', jobAction(job, 'retry')]] : [])],
