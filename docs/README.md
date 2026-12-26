@@ -7,7 +7,7 @@
 [![CI](https://img.shields.io/github/actions/workflow/status/rajarshidattapy/production_rag/ci.yml?branch=master&style=flat-square&logo=githubactions&logoColor=white&label=CI)](https://github.com/rajarshidattapy/production_rag/actions/workflows/ci.yml)
 [![License](https://img.shields.io/badge/license-proprietary-555555?style=flat-square)](../LICENSE)
 
-[Quickstart](#quickstart) Â· [Architecture](#architecture) Â· [Configuration](#configuration) Â· [Deployment](deploy.md) Â· [Observability](monitoring_observability.md)
+[Quickstart](#quickstart) · [Architecture](#architecture) · [Configuration](#configuration) · [Deployment](deploy.md) · [Observability](monitoring_observability.md)
 
 </div>
 
@@ -15,11 +15,11 @@
 
 | Layer | Stack |
 | :-- | :-- |
-| **Core** | ![Python](https://img.shields.io/badge/Python-3.11%2B-3776AB?style=flat-square&logo=python&logoColor=white) ![FastAPI](https://img.shields.io/badge/FastAPI-009688?style=flat-square&logo=fastapi&logoColor=white) ![Pydantic](https://img.shields.io/badge/Pydantic-2.14%2B-E92063?style=flat-square&logo=pydantic&logoColor=white) |
-| **Retrieval & models** | ![ChromaDB](https://img.shields.io/badge/ChromaDB-1.5%2B-FFDE2D?style=flat-square) ![OpenAI](https://img.shields.io/badge/OpenAI-412991?style=flat-square&logo=openai&logoColor=white) ![Anthropic](https://img.shields.io/badge/Anthropic-191919?style=flat-square&logo=anthropic&logoColor=white) ![OpenRouter](https://img.shields.io/badge/OpenRouter-6566F1?style=flat-square&logo=openrouter&logoColor=white) |
-| **Observability** | ![OpenTelemetry](https://img.shields.io/badge/OpenTelemetry-1.30%2B-F5A800?style=flat-square&logo=opentelemetry&logoColor=white) ![Prometheus client](https://img.shields.io/badge/Prometheus_client-0.26%2B-E6522C?style=flat-square&logo=prometheus&logoColor=white) ![Grafana](https://img.shields.io/badge/Grafana-F46800?style=flat-square&logo=grafana&logoColor=white) |
-| **Async & messaging** | RabbitMQ, Redis |
-| **Deployment** | Docker Compose |
+| **Core** | ![Python](https://img.shields.io/badge/Python-3.11%2B-3776AB?style=for-the-badge&logo=python&logoColor=white) ![FastAPI](https://img.shields.io/badge/FastAPI-009688?style=for-the-badge&logo=fastapi&logoColor=white) ![Pydantic](https://img.shields.io/badge/Pydantic-2.14%2B-E92063?style=for-the-badge&logo=pydantic&logoColor=white) |
+| **Retrieval & models** | ![ChromaDB](https://img.shields.io/badge/ChromaDB-1.5%2B-FFDE2D?style=for-the-badge&logoColor=black) ![OpenAI](https://img.shields.io/badge/OpenAI-412991?style=for-the-badge&logo=openai&logoColor=white) ![Anthropic](https://img.shields.io/badge/Anthropic-191919?style=for-the-badge&logo=anthropic&logoColor=white) ![OpenRouter](https://img.shields.io/badge/OpenRouter-6566F1?style=for-the-badge&logoColor=white) |
+| **Observability** | ![OpenTelemetry](https://img.shields.io/badge/OpenTelemetry-1.30%2B-F5A800?style=for-the-badge&logo=opentelemetry&logoColor=white) ![Prometheus](https://img.shields.io/badge/Prometheus-0.26%2B-E6522C?style=for-the-badge&logo=prometheus&logoColor=white) ![Grafana](https://img.shields.io/badge/Grafana-F46800?style=for-the-badge&logoColor=white) |
+| **Async & messaging** | ![RabbitMQ](https://img.shields.io/badge/RabbitMQ-FF6600?style=for-the-badge&logo=rabbitmq&logoColor=white) ![Redis](https://img.shields.io/badge/Redis-DC382D?style=for-the-badge&logo=redis&logoColor=white) |
+| **Deployment** | ![Docker](https://img.shields.io/badge/Docker_Compose-2496ED?style=for-the-badge&logo=docker&logoColor=white) |
 
 
 ---
@@ -116,6 +116,7 @@ Text-to-SQL is optional. Install it for development with `python -m pip install 
 Copy `.env.example` to `.env`; application settings commonly use the `RAG_` prefix; provider keys use their own names. At minimum configure an LLM provider/key. Common optional settings are `RAG_LLM_MODEL`, `RAG_DATA_DIR`, `RAG_CHROMA_PATH`, `RAG_API_KEY`, and `RAG_MCP_ENABLED`. Monitoring uses the separate `MONITOR_` prefix. Evaluation datasets are intentionally selected per corpus at the command line rather than shared across all uploaded knowledge. See the focused guides below before enabling production features.
 
 The separate Text-to-SQL endpoint is disabled until `RAG_TEXT2SQL_DSN`, `RAG_TEXT2SQL_SCHEMA`, and `RAG_API_KEY` are configured. It uses a shared PostgreSQL role, not document owner permissions; read [security](security.md) before enabling it.
+Optional DeepEval answer-correctness scoring can be installed and enabled separately; see [evaluation](evaluation.md).
 
 ## Guides
 

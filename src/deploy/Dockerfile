@@ -58,6 +58,12 @@ RUN set -e; \
     if [ "$INSTALL_SQL" = "true" ]; then set -- "$@" libpq5; fi; \
     apt-get update && apt-get install -y --no-install-recommends "$@" \
     && rm -rf /var/lib/apt/lists/*
+# Apply Debian security updates and upgrade the base image's bundled pip (the
+# slim base lags behind on both), install curl for health checks, drop cache
+RUN apt-get update && apt-get upgrade -y \
+    && apt-get install -y --no-install-recommends curl \
+    && rm -rf /var/lib/apt/lists/* \
+    && python -m pip install --no-cache-dir --upgrade "pip>=26.2"
 
 # Run as a non-root user
 RUN useradd --create-home --shell /bin/bash --uid 1001 app \

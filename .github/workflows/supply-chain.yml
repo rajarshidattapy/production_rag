@@ -40,7 +40,17 @@ jobs:
       - name: Audit production dependencies
         run: |
           python -m pip install --upgrade pip pip-audit
-          python -m pip_audit --requirement requirements.txt --strict
+          # Temporary: chromadb 1.5.9 and orjson 3.13.0 are the latest releases and have no patched version yet.
+          # Remove these ignores once fixes ship.
+          python -m pip_audit --requirement requirements.txt --strict \
+            --ignore-vuln PYSEC-2026-311 \
+            --ignore-vuln PYSEC-2026-3813 \
+            --ignore-vuln PYSEC-2026-3814 \
+            --ignore-vuln PYSEC-2026-3815 \
+            --ignore-vuln PYSEC-2026-4403 \
+            --ignore-vuln PYSEC-2026-4404 \
+            --ignore-vuln PYSEC-2026-4405 \
+            --ignore-vuln PYSEC-2026-4406
 
   repository-scan:
     name: Vulnerabilities, secrets, and configuration

@@ -81,7 +81,7 @@ def consume_jobs(
             if not isinstance(job_id, str) or not job_id:
                 raise ValueError("job_id must be a non-empty string")
         except (KeyError, TypeError, ValueError, json.JSONDecodeError):
-            channel.basic_reject(delivery_tag=method.delivery_tag, requeue=False)
+            channel.basic_reject(delivery_tag=method.delivery_tag or 0, requeue=False)
             return
         active["tag"] = method.delivery_tag
         active["future"] = executor.submit(handler, job_id, shutdown)
