@@ -1,10 +1,4 @@
-"""Where async ingest jobs wait their turn: in this process, or on a Kafka topic.
-
-The local queue keeps the original behaviour: one worker thread, jobs in arrival order, and a
-job still waiting when the process exits is lost. The Kafka queue keeps waiting jobs on a topic,
-so they survive a restart and replicas share one queue. Jobs still run one at a time: the topic
-has a single partition, so only one consumer in the group receives jobs at any moment.
-"""
+"""Single-partition Kafka transport for durable ingest jobs."""
 
 from __future__ import annotations
 
@@ -12,71 +6,15 @@ import json
 import logging
 import threading
 from collections.abc import Callable
-from concurrent.futures import Future, ThreadPoolExecutor, TimeoutError
-from typing import Any, Protocol
+from concurrent.futures import Future, ThreadPoolExecutor
+from typing import Any
+
+from src.config import Settings
+from src.ingestion.queue import IngestQueueUnavailable
 
 logger = logging.getLogger(__name__)
 
-# Runs one job and returns its final status. A job that ends "interrupted" (the process is
-# shutting down) is left on the Kafka topic so it runs again after a restart.
-JobRunner = Callable[[dict[str, Any]], str]
-
-_REQUEUE_STATUSES = {"interrupted"}
 _POLL_SECONDS = 0.5
-
-
-class QueueUnavailableError(RuntimeError):
-    """The job could not be handed to the queue."""
-
-
-class IngestQueue(Protocol):
-    def start(self) -> None: ...
-
-    def submit(self, job: dict[str, Any]) -> None: ...
-
-    def ping(self) -> None: ...
-
-    def close(self, timeout: float) -> None: ...
-
-
-class LocalIngestQueue:
-    """One worker thread in this process. Waiting jobs are lost when the process exits."""
-
-    def __init__(self, run: JobRunner) -> None:
-        self._run = run
-        self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="rag-ingest")
-        self._drained: Future[None] | None = None
-        self._lock = threading.Lock()
-
-    def start(self) -> None:
-        with self._lock:
-            if self._drained is None:
-                return
-            if not self._drained.done():
-                raise QueueUnavailableError("The previous local ingest worker is still stopping.")
-            self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="rag-ingest")
-            self._drained = None
-
-    def submit(self, job: dict[str, Any]) -> None:
-        with self._lock:
-            if self._drained is not None:
-                raise QueueUnavailableError("The local ingest worker is stopping.")
-            self._executor.submit(self._run, job)
-
-    def ping(self) -> None:
-        pass
-
-    def close(self, timeout: float | None) -> None:
-        with self._lock:
-            if self._drained is None:
-                # The API has signalled shutdown. Let the runner mark each queued job interrupted.
-                self._drained = self._executor.submit(lambda: None)
-                self._executor.shutdown(wait=False)
-            drained = self._drained
-        try:
-            drained.result(timeout=timeout)
-        except TimeoutError:
-            logger.warning("Local ingest worker is still stopping.")
 
 
 class KafkaIngestQueue:
@@ -91,7 +29,7 @@ class KafkaIngestQueue:
 
     def __init__(
         self,
-        run: JobRunner,
+        run: Callable[[str], str] | None = None,
         *,
         bootstrap_servers: str,
         topic: str,
@@ -117,6 +55,7 @@ class KafkaIngestQueue:
             **common,
             "acks": "all",
             "enable.idempotence": True,
+            "delivery.report.only.error": False,
             "message.timeout.ms": int(timeout_seconds * 1000),
         }
         self._consumer_config = {
@@ -147,6 +86,8 @@ class KafkaIngestQueue:
             return self._producer
 
     def start(self) -> None:
+        if self._run is None:
+            raise ValueError("A job handler is required to consume ingest jobs.")
         if self._thread is not None:
             return
         if self._consumer is None:
@@ -185,14 +126,16 @@ class KafkaIngestQueue:
                 # e.g. no permission to create topics: the operator creates it instead.
                 logger.warning("Could not create Kafka topic %s: %s", self._topic, exc)
         topic = admin.list_topics(self._topic, timeout=self._timeout).topics.get(self._topic)
-        if topic is not None and topic.error is None and len(topic.partitions) != 1:
+        if topic is None or topic.error is not None:
+            raise IngestQueueUnavailable(f"Kafka topic {self._topic} is unavailable.")
+        if len(topic.partitions) != 1:
             raise ValueError(
                 f"Kafka topic {self._topic} has {len(topic.partitions)} partitions; ingest jobs "
                 "need exactly one, so that they run one at a time."
             )
 
-    def submit(self, job: dict[str, Any]) -> None:
-        """Return once the broker has stored the job, or raise ``QueueUnavailableError``."""
+    def submit(self, job_id: str) -> None:
+        """Return once the broker has stored the job, or raise ``IngestQueueUnavailable``."""
         reports: list[Any] = []
 
         def delivered(err: Any, _msg: Any) -> None:
@@ -202,32 +145,30 @@ class KafkaIngestQueue:
             producer = self._get_producer()
             producer.produce(
                 self._topic,
-                key=job["job_id"].encode(),
-                value=json.dumps(job).encode(),
+                key=job_id.encode(),
+                value=json.dumps({"job_id": job_id}).encode(),
                 on_delivery=delivered,
             )
             producer.flush(self._timeout)
         except Exception as exc:
-            raise QueueUnavailableError(str(exc)) from exc
+            raise IngestQueueUnavailable("Could not submit the ingest job to Kafka.") from exc
         # flush counts the entire producer queue. Only this submission's report can confirm it.
         if not reports:
-            raise QueueUnavailableError("delivery was not confirmed before the timeout")
+            raise IngestQueueUnavailable("delivery was not confirmed before the timeout")
         if reports[0] is not None:
-            raise QueueUnavailableError(str(reports[0]))
+            raise IngestQueueUnavailable(str(reports[0]))
 
     def ping(self) -> None:
         metadata = self._get_producer().list_topics(self._topic, timeout=self._timeout)
         topic = metadata.topics.get(self._topic)
-        if topic is None or topic.error is not None:
-            raise QueueUnavailableError(f"Kafka topic {self._topic} is unavailable")
+        if topic is None or topic.error is not None or len(topic.partitions) != 1:
+            raise IngestQueueUnavailable(f"Kafka topic {self._topic} is unavailable.")
 
-    def close(self, timeout: float) -> None:
+    def close(self) -> None:
         self._closing.set()
         if self._thread is not None:
-            self._thread.join(timeout)
-            if self._thread.is_alive():
-                logger.warning("Ingest consumer did not stop within %.0f s", timeout)
-                return
+            self._thread.join()
+        self._executor.shutdown(wait=True)
         if self._consumer is not None:
             self._consumer.close()
         if self._producer is not None:
@@ -260,13 +201,16 @@ class KafkaIngestQueue:
             logger.warning("Ingest consumer: %s", msg.error())
             return None
         try:
-            job = json.loads(msg.value())
-        except ValueError:
-            logger.error("Skipping unreadable ingest job at offset %s", msg.offset())
+            job_id = json.loads(msg.value())["job_id"]
+            if not isinstance(job_id, str) or not job_id:
+                raise ValueError("Invalid job_id")
+        except (ValueError, KeyError, TypeError):
+            logger.warning("Skipping invalid ingest job at offset %s", msg.offset())
             consumer.commit(message=msg, asynchronous=False)
             return None
+        assert self._run is not None
         consumer.pause(consumer.assignment())
-        return msg, self._executor.submit(self._run, job)
+        return msg, self._executor.submit(self._run, job_id)
 
     def _hold(self, msg: Any) -> None:
         """A message while paused means the assignment changed: put it back and pause again."""
@@ -285,7 +229,7 @@ class KafkaIngestQueue:
             status = "failed"
         from confluent_kafka import TopicPartition
 
-        retry = status in _REQUEUE_STATUSES
+        retry = status == "interrupted"
         if not retry:
             self._consumer.commit(message=msg, asynchronous=False)
         try:
@@ -296,14 +240,14 @@ class KafkaIngestQueue:
             logger.debug("Partition no longer assigned after job finished", exc_info=True)
 
 
-def build_ingest_queue(settings: Any, run: JobRunner) -> IngestQueue:
-    if settings.ingest_queue == "kafka":
-        return KafkaIngestQueue(
-            run,
-            bootstrap_servers=settings.kafka_bootstrap_servers,
-            topic=settings.kafka_ingest_topic,
-            group_id=settings.kafka_consumer_group,
-            timeout_seconds=settings.kafka_timeout_seconds,
-            client_config=settings.kafka_client_config,
-        )
-    return LocalIngestQueue(run)
+def build_kafka_queue(
+    settings: Settings, run: Callable[[str], str] | None = None
+) -> KafkaIngestQueue:
+    return KafkaIngestQueue(
+        run,
+        bootstrap_servers=settings.kafka_bootstrap_servers,
+        topic=settings.kafka_ingest_topic,
+        group_id=settings.kafka_consumer_group,
+        timeout_seconds=settings.kafka_timeout_seconds,
+        client_config=settings.kafka_client_config,
+    )

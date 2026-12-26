@@ -2,6 +2,9 @@
 
 from setuptools import find_packages, setup
 
+SQL_PARSER = "sqlglot>=26,<28"
+SQL_BINARY = [SQL_PARSER, "psycopg[binary]>=3.2,<4"]
+
 setup(
     name="production-grade-rag",
     version="1.1.0",
@@ -21,18 +24,20 @@ setup(
         "numpy>=1.24.0",
         "openai>=1.0.0",
         "redis[hiredis]>=7.3,<9",
+        "pika>=1.3.2,<2",
         "confluent-kafka>=2.16.1,<3",
-        "filelock>=3.29",
     ],
     extras_require={
         "anthropic": ["anthropic>=0.30.0"],
+        "deepeval": ["deepeval>=4.3.7,<4.4", "huggingface-hub<2"],
         "dev": ["pytest>=7.4.0", "pytest-cov>=4.1.0", "tqdm>=4.65.0", "rank-bm25>=0.2.2"],
         "monitoring": [
-            "langfuse>=2.60,<3",
             "opentelemetry-sdk>=1.30",
             "opentelemetry-exporter-otlp-proto-http>=1.30",
         ],
-        "all": ["anthropic>=0.30.0", "tqdm>=4.65.0"],
+        "sql": SQL_BINARY,
+        "sql-system": [SQL_PARSER, "psycopg[c]>=3.2,<4"],
+        "all": ["anthropic>=0.30.0", "tqdm>=4.65.0", *SQL_BINARY],
     },
     classifiers=[
         "Programming Language :: Python :: 3.11",

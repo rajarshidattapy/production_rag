@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import sys
 from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from threading import Event
 
 import pytest
 
@@ -52,29 +54,32 @@ def isolate_chroma_path(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None
 
 
 @pytest.fixture(autouse=True)
+def local_ingest_worker(
+    isolate_chroma_path: None, monkeypatch: pytest.MonkeyPatch
+) -> Iterator[Event]:
+    """Exercise API/worker behavior without requiring RabbitMQ in unit tests."""
+    from src import api
+
+    monkeypatch.setattr(api._settings, "ingest_queue", "rabbitmq")
+    shutdown = Event()
+    executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="test-index-worker")
+    futures = []
+
+    def publish(job_id: str) -> None:
+        futures.append(executor.submit(api._run_ingest_job, job_id, shutdown))
+
+    monkeypatch.setattr(api, "_publish_ingest_job", publish)
+    yield shutdown
+    shutdown.set()
+    executor.shutdown(wait=True)
+
+
+@pytest.fixture(autouse=True)
 def fresh_login_limits() -> None:
     """Every test client shares one address, so attempts would otherwise add up across tests."""
     api = sys.modules.get("src.api")
     if api is not None:
         api._auth_limiter.clear()
-
-
-@pytest.fixture(autouse=True)
-def local_ingest_queue(
-    isolate_chroma_path: None, monkeypatch: pytest.MonkeyPatch
-) -> Iterator[None]:
-    """Keep async ingest work inside the test that submitted it."""
-    from src import api
-    from src.config import settings
-    from src.ingest_queue import LocalIngestQueue
-
-    monkeypatch.setattr(settings, "ingest_queue", "local")
-    queue = LocalIngestQueue(api._run_queued_ingest_job)
-    monkeypatch.setattr(api, "_ingest_queue", queue)
-    api._ingest_shutting_down.clear()
-    yield
-    api._interrupt_active_ingest_jobs()
-    queue.close(30.0)
 
 
 @pytest.fixture(autouse=True)

@@ -8,8 +8,6 @@ from __future__ import annotations
 
 import json
 import os
-import subprocess
-import sys
 import threading
 import time
 import uuid
@@ -21,8 +19,11 @@ import pytest
 from fastapi import HTTPException
 
 from src import api as api_app
+from src.api import _publish_ingest_job
 from src.config import Settings
-from src.ingest_queue import KafkaIngestQueue, LocalIngestQueue, QueueUnavailableError
+from src.ingestion.jobs import IngestJobStore
+from src.ingestion.kafka import KafkaIngestQueue
+from src.ingestion.queue import IngestQueueUnavailable
 
 
 class FakeMessage:
@@ -105,7 +106,7 @@ class FakeProducer:
 
 
 def _job(i: int) -> bytes:
-    return json.dumps({"job_id": f"job-{i}", "reset": False, "record": {}}).encode()
+    return json.dumps({"job_id": f"job-{i}"}).encode()
 
 
 def _queue(run: Any, consumer: Any = None, producer: Any = None) -> KafkaIngestQueue:
@@ -133,12 +134,12 @@ def test_jobs_run_one_at_a_time_in_order_and_are_committed_after() -> None:
     active = 0
     overlap = False
 
-    def run(job: dict[str, Any]) -> str:
+    def run(job_id: str) -> str:
         nonlocal active, overlap
         active += 1
         overlap = overlap or active > 1
         time.sleep(0.05)
-        ran.append(job["job_id"])
+        ran.append(job_id)
         assert consumer.committed == [i + 1 for i in range(len(ran) - 1)], "committed too early"
         active -= 1
         return "completed"
@@ -146,7 +147,7 @@ def test_jobs_run_one_at_a_time_in_order_and_are_committed_after() -> None:
     queue = _queue(run, consumer=consumer)
     queue.start()
     _wait_for(lambda: len(consumer.committed) == 3)
-    queue.close(5)
+    queue.close()
 
     assert ran == ["job-0", "job-1", "job-2"]
     assert not overlap
@@ -163,7 +164,7 @@ def test_consumer_keeps_polling_while_a_job_runs() -> None:
     _wait_for(lambda: consumer.polls_while_paused >= 3)
     release.set()
     _wait_for(lambda: consumer.committed == [1])
-    queue.close(5)
+    queue.close()
     assert not consumer.paused
 
 
@@ -172,7 +173,7 @@ def test_interrupted_job_is_left_on_the_topic() -> None:
     queue = _queue(lambda _job: "interrupted", consumer=consumer)
     queue.start()
     _wait_for(lambda: consumer.paused)
-    queue.close(5)
+    queue.close()
     assert consumer.committed == []
 
 
@@ -180,7 +181,7 @@ def test_failed_and_cancelled_jobs_are_committed() -> None:
     consumer = FakeConsumer([_job(0), _job(1), _job(2)])
     results = iter(["failed", "cancelled"])
 
-    def run(_job: dict[str, Any]) -> str:
+    def run(_job: str) -> str:
         status = next(results, None)
         if status is None:
             raise RuntimeError("boom")
@@ -189,16 +190,16 @@ def test_failed_and_cancelled_jobs_are_committed() -> None:
     queue = _queue(run, consumer=consumer)
     queue.start()
     _wait_for(lambda: len(consumer.committed) == 3)
-    queue.close(5)
+    queue.close()
 
 
 def test_unreadable_message_is_skipped() -> None:
-    consumer = FakeConsumer([b"not json", _job(1)])
+    consumer = FakeConsumer([b"not json", _job(1), b'{"job_id": false}', b"null"])
     ran: list[str] = []
-    queue = _queue(lambda job: (ran.append(job["job_id"]), "completed")[1], consumer=consumer)
+    queue = _queue(lambda job_id: (ran.append(job_id), "completed")[1], consumer=consumer)
     queue.start()
-    _wait_for(lambda: len(consumer.committed) == 2)
-    queue.close(5)
+    _wait_for(lambda: len(consumer.committed) == 4)
+    queue.close()
     assert ran == ["job-1"]
 
 
@@ -209,8 +210,8 @@ def test_reassigned_partition_does_not_run_the_job_twice() -> None:
     release = threading.Event()
     ran: list[str] = []
 
-    def run(job: dict[str, Any]) -> str:
-        ran.append(job["job_id"])
+    def run(job_id: str) -> str:
+        ran.append(job_id)
         started.set()
         release.wait(5)
         return "completed"
@@ -223,25 +224,25 @@ def test_reassigned_partition_does_not_run_the_job_twice() -> None:
     assert consumer.position == 0
     release.set()
     _wait_for(lambda: len(consumer.committed) == 2)
-    queue.close(5)
+    queue.close()
     assert ran == ["job-0", "job-1"]
 
 
 def test_submit_returns_once_the_broker_has_the_job() -> None:
     producer = FakeProducer()
-    _queue(lambda _job: "completed", producer=producer).submit({"job_id": "abc", "x": 1})
-    assert producer.sent == [(b"abc", json.dumps({"job_id": "abc", "x": 1}).encode())]
+    _queue(lambda _job: "completed", producer=producer).submit("abc")
+    assert producer.sent == [(b"abc", json.dumps({"job_id": "abc"}).encode())]
 
 
 @pytest.mark.parametrize("producer", [FakeProducer(error="broker down"), FakeProducer(defer=True)])
 def test_submit_raises_when_not_delivered(producer: FakeProducer) -> None:
-    with pytest.raises(QueueUnavailableError):
-        _queue(lambda _job: "completed", producer=producer).submit({"job_id": "abc"})
+    with pytest.raises(IngestQueueUnavailable):
+        _queue(lambda _job: "completed", producer=producer).submit("abc")
 
 
 def test_submit_ignores_unrelated_messages_still_buffered() -> None:
     queue = _queue(lambda _job: "completed", producer=FakeProducer(remaining=1))
-    queue.submit({"job_id": "abc"})
+    queue.submit("abc")
 
 
 def test_producer_initialization_failure_is_unavailable(
@@ -253,7 +254,7 @@ def test_producer_initialization_failure_is_unavailable(
         raise RuntimeError("topic lookup failed")
 
     monkeypatch.setattr(queue, "_get_producer", unavailable)
-    monkeypatch.setattr(api_app, "_ingest_queue", queue)
+    monkeypatch.setattr(api_app, "_kafka_producer", queue)
     with pytest.raises(HTTPException) as exc:
         api_app._enqueue_ingest_job(data_dir / "doc.txt")
     assert exc.value.status_code == 503
@@ -278,178 +279,64 @@ def test_kafka_client_config_accepts_json_scalars(monkeypatch: pytest.MonkeyPatc
     assert queue._admin_config["retry.backoff.ms"] == "150"
 
 
-def test_local_queue_drains_before_it_can_restart() -> None:
-    started = threading.Event()
-    release = threading.Event()
-    ran: list[str] = []
-
-    def run(job: dict[str, Any]) -> str:
-        if job["job_id"] == "running":
-            started.set()
-            release.wait(5)
-        ran.append(job["job_id"])
-        return "interrupted"
-
-    queue = LocalIngestQueue(run)
-    queue.submit({"job_id": "running"})
-    queue.submit({"job_id": "queued"})
-    try:
-        assert started.wait(5)
-        queue.close(0)
-        with pytest.raises(QueueUnavailableError):
-            queue.start()
-    finally:
-        release.set()
-        queue.close(5)
-    queue.start()
-    assert ran == ["running", "queued"]
-    queue.close(5)
-
-
-# ---------------------------------------------------------------------------
-# API: what happens to a job record around the queue
-# ---------------------------------------------------------------------------
-
-
-class _Recording:
-    def __init__(self, error: Exception | None = None) -> None:
-        self.jobs: list[dict[str, Any]] = []
-        self._error = error
-
-    def submit(self, job: dict[str, Any]) -> None:
-        if self._error:
-            raise self._error
-        self.jobs.append(json.loads(json.dumps(job)))  # what goes over the wire
-
-
 @pytest.fixture
 def data_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
-    monkeypatch.setattr(api_app._settings, "data_dir", tmp_path)
+    monkeypatch.setattr(api_app._settings, "ingest_queue", "kafka")
+    monkeypatch.setattr(api_app, "_publish_ingest_job", _publish_ingest_job)
     (tmp_path / "doc.txt").write_text("Kafka keeps waiting jobs on a topic.")
     return tmp_path
 
 
-def test_unavailable_queue_fails_the_request_and_the_job(
-    data_dir: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setattr(api_app, "_ingest_queue", _Recording(QueueUnavailableError("down")))
-    with pytest.raises(HTTPException) as exc:
-        api_app._enqueue_ingest_job(data_dir / "doc.txt", label="doc")
-    assert exc.value.status_code == 503
-    job_id = next(
-        i for i, j in api_app._read_persisted_ingest_jobs().items() if j.get("label") == "doc"
-    )
-    assert api_app._find_ingest_job(job_id)["status"] == "failed"
-
-
-def test_job_picked_up_elsewhere_keeps_its_owner_and_chat(
-    data_dir: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    queue = _Recording()
-    monkeypatch.setattr(api_app, "_ingest_queue", queue)
-    job_id = api_app._enqueue_ingest_job(
-        data_dir / "doc.txt", label="doc", user_id="u1", chat_id="c1"
-    )
-    # Another process: nothing about the job in memory.
-    with api_app._ingest_jobs_lock:
-        api_app._ingest_jobs.pop(job_id)
-
-    seen: dict[str, Any] = {}
-
-    def fake_run(jid: str, path: Path, reset: bool, owner: str | None) -> str:
-        seen.update(api_app._find_ingest_job(jid), path=path, owner=owner)
-        return "completed"
-
-    monkeypatch.setattr(api_app, "_run_ingest_job", fake_run)
-    assert api_app._run_queued_ingest_job(queue.jobs[0]) == "completed"
-    assert seen["user_id"] == "u1" and seen["chat_id"] == "c1" and seen["label"] == "doc"
-    assert seen["owner"] == "u1"
-    assert seen["path"] == (data_dir / "doc.txt").resolve()
-
-
-def test_queued_path_is_checked_again_when_the_job_runs(
-    data_dir: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """A message on the topic gets the same data-directory check as a request."""
-    monkeypatch.setattr(api_app, "_run_ingest_job", lambda *_a: pytest.fail("job should not run"))
-    job_id = str(uuid.uuid4())
-    message = {"job_id": job_id, "reset": False, "record": {"source": "/etc/passwd"}}
-    assert api_app._run_queued_ingest_job(message) == "failed"
-    assert api_app._find_ingest_job(job_id)["status"] == "failed"
-
-
-@pytest.fixture
-def kafka_mode(data_dir: Path, monkeypatch: pytest.MonkeyPatch) -> _Recording:
-    monkeypatch.setattr(api_app._settings, "ingest_queue", "kafka")
-    queue = _Recording()
-    monkeypatch.setattr(api_app, "_ingest_queue", queue)
-    return queue
-
-
-def _as_other_replica(job_id: str, **fields: Any) -> None:
-    """Write to the shared status file as another process would, leaving memory alone."""
-    record = {**api_app._find_ingest_job(job_id), **fields, "owner": "replica-b"}
-    api_app._update_persisted_ingest_job(job_id, lambda _saved: record)
-
-
-def test_status_comes_from_the_replica_running_the_job(kafka_mode: _Recording) -> None:
-    job_id = api_app._enqueue_ingest_job(
-        api_app._settings.data_dir / "doc.txt", user_id="u1", label="doc"
-    )
-    _as_other_replica(job_id, status="running", files_done=1)
-
-    view = api_app._ingest_job_view(job_id, api_app._find_ingest_job(job_id))
-    assert view.status == "running"  # not "pending" from this process's copy, nor "interrupted"
-    assert view.files_done == 1
-
-
 def test_cancel_through_another_replica_stops_a_waiting_job(
-    kafka_mode: _Recording, monkeypatch: pytest.MonkeyPatch
+    data_dir: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    job_id = api_app._enqueue_ingest_job(api_app._settings.data_dir / "doc.txt", label="doc")
-    monkeypatch.setattr(api_app, "_INSTANCE_ID", "replica-b")
-    cancelled = api_app.cancel_ingest_job(job_id)
-    assert cancelled.cancel_requested
-    monkeypatch.setattr(api_app, "_INSTANCE_ID", "replica-c")
-    monkeypatch.setattr(api_app, "get_pipeline", lambda: pytest.fail("job should not run"))
-    assert api_app._run_queued_ingest_job(kafka_mode.jobs[0]) == "cancelled"
+    monkeypatch.setattr(api_app, "_publish_ingest_job", lambda _: None)
+    job_id = api_app._enqueue_ingest_job(data_dir / "doc.txt")
+    worker_store = IngestJobStore(api_app.get_ingest_job_store().path)
+    assert api_app.cancel_ingest_job(job_id).cancel_requested
+    monkeypatch.setattr(api_app, "get_ingest_job_store", lambda: worker_store)
+    monkeypatch.setattr(
+        api_app, "get_pipeline", lambda: pytest.fail("cancelled job should not run")
+    )
+    assert api_app._run_ingest_job(job_id) == "cancelled"
 
 
-def test_job_stopped_by_shutdown_waits_to_run_again(
-    kafka_mode: _Recording, monkeypatch: pytest.MonkeyPatch
+def test_shutdown_leaves_waiting_job_pending(
+    data_dir: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    job_id = api_app._enqueue_ingest_job(api_app._settings.data_dir / "doc.txt", label="doc")
-    api_app._interrupt_active_ingest_jobs()
-    assert api_app._run_queued_ingest_job(kafka_mode.jobs[0]) == "interrupted"
-    job = api_app._find_ingest_job(job_id)
-    assert job["status"] == "pending"  # so "Run again" isn't offered on top of redelivery
-    assert not api_app._can_cancel_here(job_id, {**job, "status": "running"})
+    monkeypatch.setattr(api_app, "_publish_ingest_job", lambda _: None)
+    job_id = api_app._enqueue_ingest_job(data_dir / "doc.txt")
+    shutdown = threading.Event()
+    shutdown.set()
+    assert api_app._run_ingest_job(job_id, shutdown) == "interrupted"
+    assert api_app._find_ingest_job(job_id)["status"] == "pending"
 
 
 @pytest.mark.parametrize("reset", [True, "false"])
 def test_kafka_worker_rejects_disallowed_or_malformed_reset(
-    kafka_mode: _Recording, monkeypatch: pytest.MonkeyPatch, reset: Any
+    data_dir: Path, monkeypatch: pytest.MonkeyPatch, reset: Any
 ) -> None:
     monkeypatch.setattr(api_app._settings, "allow_store_reset", False)
     monkeypatch.setattr(api_app, "get_pipeline", lambda: pytest.fail("job should not run"))
-    job_id = api_app._enqueue_ingest_job(api_app._settings.data_dir / "doc.txt")
-    message = {**kafka_mode.jobs[0], "reset": reset}
-    consumer = FakeConsumer([json.dumps(message).encode()])
-    queue = _queue(api_app._run_queued_ingest_job, consumer=consumer)
+    monkeypatch.setattr(api_app, "_publish_ingest_job", lambda _: None)
+    job_id = api_app._enqueue_ingest_job(data_dir / "doc.txt", reset=reset)
+    consumer = FakeConsumer([json.dumps({"job_id": job_id, "reset": False}).encode()])
+    queue = _queue(api_app._run_ingest_job, consumer=consumer)
     queue.start()
     try:
         _wait_for(lambda: consumer.committed == [1])
         status = api_app._find_ingest_job(job_id)
         assert status["status"] == "failed"
-        assert ("RAG_ALLOW_STORE_RESET" if reset is True else "Invalid queued") in status["error"]
+        assert ("RAG_ALLOW_STORE_RESET" if reset is True else "Invalid reset") in status["error"]
     finally:
-        queue.close(5)
+        queue.close()
 
 
 def test_missing_source_reports_failure_in_chat(
-    kafka_mode: _Recording, monkeypatch: pytest.MonkeyPatch
+    data_dir: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    source = api_app._settings.data_dir / "doc.txt"
+    monkeypatch.setattr(api_app, "_publish_ingest_job", lambda _: None)
+    source = data_dir / "doc.txt"
     job_id = api_app._enqueue_ingest_job(source, user_id="u1", chat_id="c1")
     source.unlink()
     notes: list[str] = []
@@ -460,74 +347,38 @@ def test_missing_source_reports_failure_in_chat(
             notes.append(note)
 
     monkeypatch.setattr(api_app, "get_chat_store", ChatStore)
-    assert api_app._run_queued_ingest_job(kafka_mode.jobs[0]) == "failed"
+    assert api_app._run_ingest_job(job_id) == "failed"
     assert api_app._find_ingest_job(job_id)["status"] == "failed"
     assert notes == ["Indexing stopped with an error after 0 files."]
 
 
 def test_late_delivery_cannot_run_after_submission_is_rejected(
-    kafka_mode: _Recording, monkeypatch: pytest.MonkeyPatch
+    data_dir: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     producer = FakeProducer(defer=True)
     monkeypatch.setattr(
-        api_app, "_ingest_queue", _queue(api_app._run_queued_ingest_job, producer=producer)
+        api_app, "_kafka_producer", _queue(api_app._run_ingest_job, producer=producer)
     )
     monkeypatch.setattr(api_app, "get_pipeline", lambda: pytest.fail("rejected job should not run"))
     with pytest.raises(HTTPException) as exc:
-        api_app._enqueue_ingest_job(api_app._settings.data_dir / "doc.txt")
+        api_app._enqueue_ingest_job(data_dir / "doc.txt")
     assert exc.value.status_code == 503
-    message = json.loads(producer.sent[0][1])
-    assert api_app._run_queued_ingest_job(message) == "failed"
-    assert api_app._find_ingest_job(message["job_id"])["status"] == "failed"
+    job_id = json.loads(producer.sent[0][1])["job_id"]
+    assert api_app._run_ingest_job(job_id) == "failed"
+    assert api_app._find_ingest_job(job_id)["status"] == "failed"
 
 
 def test_unconfirmed_submission_already_handled_by_worker_returns_job_id(
-    kafka_mode: _Recording, monkeypatch: pytest.MonkeyPatch
+    data_dir: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    class AlreadyDelivered:
-        def submit(self, message: dict[str, Any]) -> None:
-            api_app._settings.data_dir.joinpath("doc.txt").unlink()
-            assert api_app._run_queued_ingest_job(message) == "failed"
-            raise QueueUnavailableError("acknowledgement timed out")
+    def already_delivered(job_id: str) -> None:
+        (data_dir / "doc.txt").unlink()
+        assert api_app._run_ingest_job(job_id) == "failed"
+        raise IngestQueueUnavailable("acknowledgement timed out")
 
-    monkeypatch.setattr(api_app, "_ingest_queue", AlreadyDelivered())
-    job_id = api_app._enqueue_ingest_job(api_app._settings.data_dir / "doc.txt")
-    assert "unavailable" not in api_app._find_ingest_job(job_id)["error"]
-
-
-def test_status_update_waits_for_lock_held_by_another_process(kafka_mode: _Recording) -> None:
-    job_id = api_app._enqueue_ingest_job(api_app._settings.data_dir / "doc.txt")
-    lock_path = api_app._ingest_jobs_path().with_suffix(".lock")
-    code = (
-        "import sys; from filelock import FileLock\n"
-        "with FileLock(sys.argv[1]):\n"
-        "    print('locked', flush=True)\n"
-        "    sys.stdin.readline()\n"
-    )
-    with subprocess.Popen(
-        [sys.executable, "-c", code, str(lock_path)],
-        stdin=subprocess.PIPE,
-        stdout=subprocess.PIPE,
-        text=True,
-    ) as lock_holder:
-        updating = threading.Event()
-        done = threading.Event()
-
-        def save_progress() -> None:
-            updating.set()
-            api_app._record_ingest_job(job_id, files_done=1)
-            done.set()
-
-        writer = threading.Thread(target=save_progress)
-        try:
-            assert lock_holder.stdout.readline().strip() == "locked"
-            writer.start()
-            assert updating.wait(5)
-            assert not done.wait(0.2)
-        finally:
-            lock_holder.communicate(input="release\n", timeout=5)
-        writer.join(5)
-    assert api_app._find_ingest_job(job_id)["files_done"] == 1
+    monkeypatch.setattr(api_app, "_publish_ingest_job", already_delivered)
+    job_id = api_app._enqueue_ingest_job(data_dir / "doc.txt")
+    assert "timed out" not in api_app._find_ingest_job(job_id)["error"]
 
 
 @pytest.mark.skipif(
@@ -538,8 +389,8 @@ def test_real_broker_round_trip() -> None:
     ran: list[str] = []
     done = threading.Event()
 
-    def run(job: dict[str, Any]) -> str:
-        ran.append(job["job_id"])
+    def run(job_id: str) -> str:
+        ran.append(job_id)
         if len(ran) == 2:
             done.set()
         return "completed"
@@ -551,12 +402,12 @@ def test_real_broker_round_trip() -> None:
         group_id=f"{topic}-group",
         timeout_seconds=10.0,
     )
-    queue.submit({"job_id": "first", "reset": False, "record": {}})
-    queue.submit({"job_id": "second", "reset": False, "record": {}})
+    queue.submit("first")
+    queue.submit("second")
     queue.ping()
     queue.start()
     try:
         assert done.wait(60), f"only ran {ran}"
     finally:
-        queue.close(10)
+        queue.close()
     assert ran == ["first", "second"]

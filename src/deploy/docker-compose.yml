@@ -1,4 +1,19 @@
 services:
+  rabbitmq:
+    image: rabbitmq:4.2.9-alpine
+    container_name: rag-rabbitmq
+    environment:
+      RABBITMQ_DEFAULT_USER: rag
+      RABBITMQ_DEFAULT_PASS: rag-local-only
+    # The broker is private to the Compose network; only the API publishes and worker consumes.
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+
   redis:
     image: redis:7.2.17-alpine
     container_name: rag-redis
@@ -11,8 +26,7 @@ services:
       timeout: 5s
       retries: 5
 
-  # Optional ingest job queue. Start with `docker compose --profile kafka up` and set
-  # RAG_INGEST_QUEUE=kafka. Single-node KRaft; like Redis, not published to the host.
+  # Optional single-node broker for RAG_INGEST_QUEUE=kafka, private to the Compose network.
   kafka:
     image: apache/kafka:4.3.2
     container_name: rag-kafka
@@ -71,8 +85,8 @@ services:
 
   api:
     build:
-      context: .
-      dockerfile: Dockerfile
+      context: ../..
+      dockerfile: src/deploy/Dockerfile
     container_name: rag-api
     ports:
       - "8000:8000"
@@ -80,14 +94,23 @@ services:
       - RAG_CHROMA_HOST=chroma
       - RAG_CHROMA_PORT=8000
       - RAG_REDIS_URL=redis://redis:6379/0
-      - RAG_INGEST_QUEUE=${RAG_INGEST_QUEUE:-local}
-      - RAG_KAFKA_BOOTSTRAP_SERVERS=kafka:9092
+      - RAG_INGEST_QUEUE=${RAG_INGEST_QUEUE:-rabbitmq}
+      - RAG_KAFKA_BOOTSTRAP_SERVERS=${RAG_KAFKA_BOOTSTRAP_SERVERS:-kafka:9092}
+      - RAG_KAFKA_INGEST_TOPIC
+      - RAG_KAFKA_CONSUMER_GROUP
+      - RAG_KAFKA_TIMEOUT_SECONDS
+      - RAG_KAFKA_CLIENT_CONFIG
+      - RAG_RABBITMQ_URL=${RAG_RABBITMQ_URL:-amqp://rag:rag-local-only@rabbitmq:5672/%2F}
       - RAG_LLM_PROVIDER=${RAG_LLM_PROVIDER:-openai}
       - RAG_LLM_MODEL=${RAG_LLM_MODEL:-gpt-4o-mini}
       - RAG_OPENROUTER_MODE=${RAG_OPENROUTER_MODE:-auto}
       - RAG_API_KEY=${RAG_API_KEY:-}
       - RAG_ALLOW_SIGNUP=${RAG_ALLOW_SIGNUP:-true}
       - RAG_ALLOW_STORE_RESET=${RAG_ALLOW_STORE_RESET:-false}
+      - RAG_MCP_ENABLED=${RAG_MCP_ENABLED:-false}
+      - RAG_MCP_ALLOWED_HOSTS=${RAG_MCP_ALLOWED_HOSTS:-}
+      - RAG_REDACT_ANSWERS
+      - RAG_SOURCE_ROLES
       # Who may set the client address. Use * only once port 8000 is no longer published.
       - FORWARDED_ALLOW_IPS=${FORWARDED_ALLOW_IPS:-127.0.0.1}
       - RAG_SESSION_TTL_HOURS=${RAG_SESSION_TTL_HOURS:-720}
@@ -97,15 +120,18 @@ services:
       - OPENAI_API_KEY=${OPENAI_API_KEY:-}
       - ANTHROPIC_API_KEY=${ANTHROPIC_API_KEY:-}
     volumes:
-      - ./data:/app/data
+      - ../../data:/app/data
+      # Secrets as files, one per variable named in lowercase (openai_api_key, rag_api_key,
+      # rag_rabbitmq_url, ...). A file here wins over the variable above, so production
+      # keeps keys out of .env and `docker inspect`. Owner uid 1001, mode 600.
+      - ../../secrets:/run/secrets:ro
     depends_on:
       chroma:
         condition: service_healthy
       redis:
         condition: service_healthy
-      kafka:
+      rabbitmq:
         condition: service_healthy
-        required: false # only when the kafka profile is enabled
     restart: unless-stopped
     healthcheck:
       test: ["CMD-SHELL", "curl -sf http://localhost:8000/healthz || exit 1"]
@@ -113,6 +139,46 @@ services:
       timeout: 10s
       retries: 3
       start_period: 30s
+
+  worker:
+    build:
+      context: ../..
+      dockerfile: src/deploy/Dockerfile
+    container_name: rag-index-worker
+    command: ["-m", "src.worker"]
+    healthcheck:
+      disable: true
+    environment:
+      - RAG_CHROMA_HOST=chroma
+      - RAG_CHROMA_PORT=8000
+      - RAG_REDIS_URL=redis://redis:6379/0
+      - RAG_INGEST_QUEUE=${RAG_INGEST_QUEUE:-rabbitmq}
+      - RAG_KAFKA_BOOTSTRAP_SERVERS=${RAG_KAFKA_BOOTSTRAP_SERVERS:-kafka:9092}
+      - RAG_KAFKA_INGEST_TOPIC
+      - RAG_KAFKA_CONSUMER_GROUP
+      - RAG_KAFKA_TIMEOUT_SECONDS
+      - RAG_KAFKA_CLIENT_CONFIG
+      - RAG_RABBITMQ_URL=${RAG_RABBITMQ_URL:-amqp://rag:rag-local-only@rabbitmq:5672/%2F}
+      - RAG_LLM_PROVIDER=${RAG_LLM_PROVIDER:-openai}
+      - RAG_LLM_MODEL=${RAG_LLM_MODEL:-gpt-4o-mini}
+      - RAG_OPENROUTER_MODE=${RAG_OPENROUTER_MODE:-auto}
+      - RAG_ALLOW_STORE_RESET=${RAG_ALLOW_STORE_RESET:-false}
+      - RAG_REDACT_ANSWERS
+      - RAG_SOURCE_ROLES
+      - OPENAI_API_KEY=${OPENAI_API_KEY:-}
+      - ANTHROPIC_API_KEY=${ANTHROPIC_API_KEY:-}
+    volumes:
+      - ../../data:/app/data
+      - ../../secrets:/run/secrets:ro
+    depends_on:
+      chroma:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+    restart: unless-stopped
+    stop_grace_period: 90s
 
 volumes:
   chroma_data:
