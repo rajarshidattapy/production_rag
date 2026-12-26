@@ -9,8 +9,11 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 WORKDIR /install
 
-COPY requirements.txt ./
-RUN pip install --no-cache-dir --prefix=/install/pkg -r requirements.txt
+ARG INSTALL_CELERY=false
+COPY requirements.txt requirements-celery.txt ./
+RUN set -- -r requirements.txt; \
+    if [ "$INSTALL_CELERY" = "true" ]; then set -- "$@" -r requirements-celery.txt; fi; \
+    pip install --no-cache-dir --prefix=/install/pkg "$@"
 
 # ── Stage 2: model cache ────────────────────────────────────────────────────
 FROM python:3.12-slim AS model-cache

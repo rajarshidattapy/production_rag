@@ -14,7 +14,14 @@ from src.deploy.secret_files import SecretFilesSource
 AccessName = Annotated[str, StringConstraints(pattern=r"^[a-z0-9][a-z0-9_.-]{0,63}$")]
 
 # Read from a secrets manager's files first (see src/deploy/secret_files.py), then the environment.
-SECRET_FIELDS = ("openai_api_key", "anthropic_api_key", "api_key", "redis_url", "rabbitmq_url")
+SECRET_FIELDS = (
+    "openai_api_key",
+    "anthropic_api_key",
+    "api_key",
+    "redis_url",
+    "rabbitmq_url",
+    "celery_broker_url",
+)
 
 
 class Settings(BaseSettings):
@@ -61,6 +68,11 @@ class Settings(BaseSettings):
     # RabbitMQ rejects names starting with "amq." (reserved); the ingest worker would just
     # fail to declare the queue, so that's left for RabbitMQ to reject rather than checked here.
     ingest_queue_name: str = Field(default="rag.ingest", pattern=r"^[A-Za-z0-9._-]{1,128}$")
+
+    ingest_queue: Literal["rabbitmq", "celery"] = "rabbitmq"
+    celery_broker_url: str = Field(default="redis://127.0.0.1:6379/0", repr=False)
+    celery_task_queue: str = "rag-ingest"
+    celery_visibility_timeout_seconds: int = Field(default=259_200, ge=60)
 
     # ---------- Chunking ----------
     chunk_size: int = 800

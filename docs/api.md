@@ -35,6 +35,8 @@ When `RAG_API_KEY` is set, send `Authorization: Bearer <key>` to protected endpo
 
 `/query` and `/query/stream` accept a question plus optional retrieval controls: `top_k`, `use_hybrid`, `use_reranker`, and `self_heal`. Responses contain `answer` and `citations`; healed requests may also contain `healing` metadata. The API returns `X-Request-ID` on responses and usage headers where available.
 
+A Celery publication error returns `503` and remains retryable in job history. If the broker accepted the original message, the worker can still complete it. Retrying an unconfirmed publication reuses the job ID.
+
 ## Accounts and chats
 
 | Method | Path | Purpose |

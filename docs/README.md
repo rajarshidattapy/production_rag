@@ -31,7 +31,7 @@ Documents -> Loader -> Chunker -> ChromaDB (dense vectors, per language)
                                      |
                                      +-> BM25 index (built on first hybrid query)
 
-POST /ingest/async -> RabbitMQ -> indexing worker -> Loader (one job at a time)
+POST /ingest/async -> RabbitMQ or Celery -> indexing worker -> Loader (one job at a time)
 
 Query -> Detect language -> Vector search            (default)
                             or Hybrid search         (use_hybrid=true)
@@ -52,7 +52,7 @@ flowchart TD
     UI[Browser UI] -->|PDF only| UPLOAD["POST /upload<br/>checks .pdf extension and size"]
     UPLOAD --> SAVE[Save under data/uploads]
     SAVE --> ASYNC["POST /ingest/async"]
-    ASYNC --> QUEUE[(RabbitMQ)]
+    ASYNC --> QUEUE[(RabbitMQ or Celery)]
     QUEUE --> WORKER["Indexing worker<br/>one job at a time"]
     WORKER --> INGEST[Ingest]
     SERVER["POST /ingest<br/>or scripts/ingest.py"] -->|path inside the data directory| INGEST
@@ -108,6 +108,8 @@ python -m uvicorn src.api:app --reload
 Open `http://localhost:8000`, or use the API documentation at `http://localhost:8000/docs`. For a server-side document, call `POST /ingest`; then call `POST /query` with `{"question": "..."}`.
 
 ## Configuration
+
+RabbitMQ is the default ingestion transport. Use the [Celery override](deploy.md#optional-celery-worker) for a Celery worker with a durable Redis broker.
 
 Copy `.env.example` to `.env`; application settings commonly use the `RAG_` prefix; provider keys use their own names. At minimum configure an LLM provider/key. Common optional settings are `RAG_LLM_MODEL`, `RAG_DATA_DIR`, `RAG_CHROMA_PATH`, `RAG_API_KEY`, and `RAG_MCP_ENABLED`. Monitoring uses the separate `MONITOR_` prefix. Evaluation datasets are intentionally selected per corpus at the command line rather than shared across all uploaded knowledge. See the focused guides below before enabling production features.
 

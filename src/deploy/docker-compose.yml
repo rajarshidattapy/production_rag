@@ -62,6 +62,10 @@ services:
     environment:
       - RAG_CHROMA_HOST=chroma
       - RAG_CHROMA_PORT=8000
+      - RAG_EMBEDDING_MODEL=${RAG_EMBEDDING_MODEL:-sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2}
+      - RAG_EMBEDDING_DIM=${RAG_EMBEDDING_DIM:-384}
+      - RAG_CHUNK_SIZE=${RAG_CHUNK_SIZE:-800}
+      - RAG_CHUNK_OVERLAP=${RAG_CHUNK_OVERLAP:-150}
       - RAG_REDIS_URL=redis://redis:6379/0
       - RAG_RABBITMQ_URL=${RAG_RABBITMQ_URL:-amqp://rag:rag-local-only@rabbitmq:5672/%2F}
       - RAG_LLM_PROVIDER=${RAG_LLM_PROVIDER:-openai}
@@ -114,6 +118,10 @@ services:
     environment:
       - RAG_CHROMA_HOST=chroma
       - RAG_CHROMA_PORT=8000
+      - RAG_EMBEDDING_MODEL=${RAG_EMBEDDING_MODEL:-sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2}
+      - RAG_EMBEDDING_DIM=${RAG_EMBEDDING_DIM:-384}
+      - RAG_CHUNK_SIZE=${RAG_CHUNK_SIZE:-800}
+      - RAG_CHUNK_OVERLAP=${RAG_CHUNK_OVERLAP:-150}
       - RAG_REDIS_URL=redis://redis:6379/0
       - RAG_RABBITMQ_URL=${RAG_RABBITMQ_URL:-amqp://rag:rag-local-only@rabbitmq:5672/%2F}
       - RAG_LLM_PROVIDER=${RAG_LLM_PROVIDER:-openai}

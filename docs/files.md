@@ -15,9 +15,11 @@ This is a RAG (Retrieval-Augmented Generation) application: it ingests documents
 | `index.html` (index.html)                                   | Single-page browser chat/upload UI served by the API.                                                                   |
 | `docs.html` (docs.html)                                     | Browser-based renderer for the Markdown files in `docs/`.                                                               |
 | `pyproject.toml` (pyproject.toml)                           | Python project metadata, tooling configuration, lint/test settings.                                                     |
+| `requirements-celery.txt` | Optional Celery and Redis transport dependencies for the container build and audit. |
 | `requirements.txt` (requirements.txt)                       | Python dependencies.                                                                                                    |
 | `setup.py` (setup.py) | Package/install definition and console entry points.                                                                    |
 | `src/deploy/Dockerfile`                                     | Container image build instructions for the API/worker.                                                                  |
+| `src/deploy/compose.celery.yml` | Opt-in Celery transport and durable Redis broker. |
 | `src/deploy/docker-compose.yml`                             | Local multi-service deployment: API, worker, RabbitMQ, Redis, and Chroma.                                      |
 | `.env`                        | Local runtime settings and secrets; do not commit/share it.                                                             |
 | `.env.example`        | Example environment configuration; see source settings for the full set.                                                              |
@@ -36,6 +38,7 @@ This is a RAG (Retrieval-Augmented Generation) application: it ingests documents
 | API layer          | `api.py` (src/api.py)                                            | FastAPI app and HTTP endpoints: health, upload, ingest, query, streaming, users, chats, job status, metrics.                    |
 | Core orchestration | `pipeline.py` (src/pipeline.py)                        | The central RAG flow: load → screen → chunk → index → retrieve → generate → cite; also controls access and document visibility. |
 | Settings           | `config.py` (src/config.py)                                | Reads and validates `RAG_*` environment configuration.                                                                          |
+| Celery transport | `celery_app.py` (src/celery_app.py) | Publishes job IDs and consumes them using the shared ingestion job store. |
 | Background worker  | `worker.py` (src/worker.py)                                | RabbitMQ consumer that processes queued ingestion jobs.                                                                         |
 | MCP                | `mcp_server.py` (src/mcp\_server.py)                       | Read-only MCP interface for external AI clients: search, ask, inspect passages/sections/documents.                              |
 | Auditing           | `audit.py` (src/audit.py)                                    | Audit logging for security-sensitive operations.                                                                                |

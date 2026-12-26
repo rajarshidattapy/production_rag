@@ -27,7 +27,7 @@ jobs:
       - name: Install dependencies
         run: |
           pip install -r requirements.txt
-          pip install -e .
+          pip install -e ".[celery]"
 
       - name: Lint with ruff
         run: ruff check src/ tests/ scripts/

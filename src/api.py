@@ -841,6 +841,8 @@ def _find_ingest_job(job_id: str) -> dict[str, Any] | None:
 
 def _ingest_job_view(job_id: str, job: dict[str, Any]) -> IngestJobStatusResponse:
     """A job as clients see it, with internal routing fields removed."""
+    if job.get("status") == "publish_failed":
+        job = {**job, "status": "failed"}
     return IngestJobStatusResponse(
         job_id=job_id,
         **{key: value for key, value in job.items() if key not in ("user_id", "source", "reset")},
@@ -904,8 +906,8 @@ def _run_ingest_job(job_id: str, shutdown: threading.Event | None = None) -> str
     if job is None:
         logger.warning("Discarding ingest message %s: no job record exists", job_id)
         return "discarded"
-    if job.get("status") not in _UNFINISHED_JOB_STATUSES | {"interrupted"}:
-        # RabbitMQ can redeliver after an acknowledgement is lost. Terminal records make
+    if job.get("status") not in _UNFINISHED_JOB_STATUSES | {"interrupted", "publish_failed"}:
+        # Brokers can redeliver after an acknowledgement is lost. Terminal records make
         # completion idempotent, including chat notes and reset jobs.
         return str(job["status"])
 
@@ -959,6 +961,15 @@ def _run_ingest_job(job_id: str, shutdown: threading.Event | None = None) -> str
 
 
 def _publish_ingest_job(job_id: str) -> None:
+    if _settings.ingest_queue == "celery":
+        try:
+            from src.celery_app import submit_ingest_job
+        except ImportError as exc:
+            raise IngestQueueUnavailable(
+                "Install the celery extra to use Celery ingestion."
+            ) from exc
+        submit_ingest_job(job_id)
+        return
     if not _settings.rabbitmq_url:
         raise IngestQueueUnavailable("RAG_RABBITMQ_URL is not configured.")
     publish_job(_settings.rabbitmq_url, _settings.ingest_queue_name, job_id)
@@ -974,12 +985,18 @@ def _enqueue_ingest_job(source_path: Path, reset: bool = False, **fields: Any) -
         created_at=time.time(),
         **fields,
     )
+    _publish_or_report_ingest_job(job_id)
+    return job_id
+
+
+def _publish_or_report_ingest_job(job_id: str) -> None:
     try:
         _publish_ingest_job(job_id)
     except IngestQueueUnavailable as exc:
-        _record_ingest_job(job_id, status="failed", error=str(exc))
+        status = "publish_failed" if _settings.ingest_queue == "celery" else "failed"
+        # A worker may already be running a message whose publisher saw an error.
+        get_ingest_job_store().put(job_id, expected_status="pending", status=status, error=str(exc))
         raise HTTPException(status_code=503, detail=str(exc)) from exc
-    return job_id
 
 
 def _user_for_session(rag_session: str | None) -> User | None:
@@ -1008,7 +1025,7 @@ async def ingest_async(
 
     Poll ``GET /ingest/jobs/{job_id}`` for status. Path validation happens
     synchronously before the job is created, so a bad path still fails fast
-    with a 400 rather than surfacing as an async job failure. RabbitMQ delivers
+    with a 400 rather than surfacing as an async job failure. The configured broker delivers
     jobs to the separate indexing worker, one at a time. Text is searchable as
     each batch is stored.
     """
@@ -1068,6 +1085,13 @@ def retry_ingest_job(job_id: str, rag_session: str | None = Cookie(None)) -> Ing
     job = _job_for_requester(job_id, rag_session)
     if _ingest_job_view(job_id, job).status not in _RESUMABLE_JOB_STATUSES:
         raise HTTPException(status_code=409, detail="Only a job that didn't finish can be rerun.")
+    if job.get("status") == "publish_failed":
+        # Reuse the original job so an accepted copy and a retry share terminal state.
+        _publish_or_report_ingest_job(job_id)
+        get_ingest_job_store().put(
+            job_id, expected_status="publish_failed", status="pending", error=None
+        )
+        return IngestJobResponse(job_id=job_id, status="pending")
     new_id = _enqueue_ingest_job(
         _resolve_ingest_source(job["source"]),
         label=job.get("label"),

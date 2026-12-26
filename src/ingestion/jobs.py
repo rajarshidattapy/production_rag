@@ -1,6 +1,6 @@
 """Durable ingest-job state shared by API and worker processes.
 
-RabbitMQ owns delivery; SQLite owns the user-visible job record. Keeping those
+The broker owns delivery; SQLite owns the user-visible job record. Keeping those
 responsibilities separate lets API replicas poll and cancel work without sharing
 Python memory with the indexing worker.
 """
@@ -52,7 +52,9 @@ class IngestJobStore:
         finally:
             connection.close()
 
-    def put(self, job_id: str, **fields: Any) -> dict[str, Any]:
+    def put(
+        self, job_id: str, *, expected_status: str | None = None, **fields: Any
+    ) -> dict[str, Any]:
         """Atomically merge fields into a job, preserving concurrent cancellation flags."""
         now = time.time()
         with self._connect() as connection:
@@ -61,6 +63,8 @@ class IngestJobStore:
                 "SELECT payload FROM ingest_jobs WHERE id = ?", (job_id,)
             ).fetchone()
             record = json.loads(row["payload"]) if row else {}
+            if expected_status is not None and record.get("status") != expected_status:
+                return record
             record.update(fields)
             status = str(record.get("status", "pending"))
             created_at = float(record.get("created_at", now))
@@ -99,7 +103,7 @@ class IngestJobStore:
             """
             DELETE FROM ingest_jobs WHERE id IN (
                 SELECT id FROM ingest_jobs
-                WHERE status NOT IN ('pending', 'running')
+                WHERE status NOT IN ('pending', 'running', 'publish_failed')
                 ORDER BY created_at ASC
                 LIMIT ?
             )

@@ -2,6 +2,8 @@
 
 ## Fast feedback
 
+Install the Celery extra with `python -m pip install -e ".[celery]"` before running the full suite. Run `pytest -q tests/test_celery_ingestion.py` to check job delivery, unconfirmed publications, and retries with a stub broker and isolated job store.
+
 ```bash
 pytest -q
 pytest -q tests/test_evaluation.py
