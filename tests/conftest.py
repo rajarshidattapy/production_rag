@@ -74,7 +74,7 @@ def local_ingest_queue(
     api._ingest_shutting_down.clear()
     yield
     api._interrupt_active_ingest_jobs()
-    queue.close(None)
+    queue.close(30.0)
 
 
 @pytest.fixture(autouse=True)
