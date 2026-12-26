@@ -2,7 +2,7 @@
 
 ## Test database
 
-The full suite needs a dedicated PostgreSQL test database with pgvector available and a role that can create schemas. CI starts one automatically. To start it locally, run the command below with Docker or substitute `podman` for `docker`.
+The full suite needs a dedicated PostgreSQL test database with pgvector available and a role that can create schemas and install the vector extension, or a database where the extension is already installed. CI starts one automatically. To start it locally, run the command below with Docker or substitute `podman` for `docker`.
 
 ```bash
 docker run --rm -d --name rag-postgres-test -p 127.0.0.1:55432:5432 -e POSTGRES_DB=rag -e POSTGRES_USER=rag -e POSTGRES_PASSWORD=rag-test docker.io/pgvector/pgvector:0.8.2-pg17
