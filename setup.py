@@ -2,6 +2,9 @@
 
 from setuptools import find_packages, setup
 
+SQL_PARSER = "sqlglot>=26,<28"
+SQL_BINARY = [SQL_PARSER, "psycopg[binary]>=3.2,<4"]
+
 setup(
     name="production-grade-rag",
     version="1.1.0",
@@ -31,7 +34,9 @@ setup(
             "opentelemetry-sdk>=1.30",
             "opentelemetry-exporter-otlp-proto-http>=1.30",
         ],
-        "all": ["anthropic>=0.30.0", "tqdm>=4.65.0"],
+        "sql": SQL_BINARY,
+        "sql-system": [SQL_PARSER, "psycopg[c]>=3.2,<4"],
+        "all": ["anthropic>=0.30.0", "tqdm>=4.65.0", *SQL_BINARY],
     },
     classifiers=[
         "Programming Language :: Python :: 3.11",

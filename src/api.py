@@ -477,6 +477,17 @@ class QueryRequest(BaseModel):
     )
 
 
+class SQLQueryRequest(BaseModel):
+    question: str = Field(min_length=1, max_length=2000)
+
+
+class SQLQueryResponse(BaseModel):
+    sql: str
+    columns: list[str]
+    rows: list[list[Any]]
+    truncated: bool
+
+
 class CitationResponse(BaseModel):
     chunk_id: str
     source: str
@@ -1160,6 +1171,49 @@ async def query(
     finally:
         retrieval_owners.reset(owners_token)
         request_usage.reset(token)
+
+
+def _redact_sql_value(value: Any) -> Any:
+    """Redact strings in scalar and structured PostgreSQL results."""
+    if isinstance(value, str):
+        return _outgoing(value)
+    if isinstance(value, (list, tuple)):
+        return [_redact_sql_value(item) for item in value]
+    if isinstance(value, dict):
+        return {_redact_sql_value(key): _redact_sql_value(item) for key, item in value.items()}
+    return value
+
+
+@app.post("/query/sql", response_model=SQLQueryResponse, dependencies=[_auth])
+async def query_sql(request: SQLQueryRequest) -> SQLQueryResponse:
+    """Query the explicitly configured shared read-only database."""
+    if not _RAG_API_KEY:
+        raise HTTPException(status_code=503, detail="Database queries require an API key.")
+    try:
+        from src.text2sql import SQLQueryError, query_database
+    except ImportError as exc:
+        raise HTTPException(
+            status_code=503, detail="Text-to-SQL dependencies are unavailable."
+        ) from exc
+
+    audit.note(question_chars=len(request.question))
+    try:
+        result = await asyncio.wait_for(query_database(request.question), _query_timeout())
+    except SQLQueryError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except TimeoutError as exc:
+        raise HTTPException(status_code=504, detail="The query timed out.") from exc
+    except RuntimeError as exc:
+        raise HTTPException(status_code=503, detail="Database query unavailable.") from exc
+    except Exception as exc:
+        logger.warning("Database query failed (%s)", type(exc).__name__)
+        raise HTTPException(status_code=502, detail="Database query failed.") from exc
+    audit.note(
+        sql_sha256=hashlib.sha256(result["sql"].encode()).hexdigest(), rows=len(result["rows"])
+    )
+    if _settings.redact_answers:
+        result = _redact_sql_value(result)
+    return SQLQueryResponse(**result)
 
 
 @app.get("/chunks/{chunk_id}", response_model=ChunkResponse, dependencies=[_auth])

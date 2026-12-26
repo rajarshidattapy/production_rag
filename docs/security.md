@@ -4,6 +4,11 @@ Use HTTPS, a strong `RAG_API_KEY`, secure session cookies, and restrictive CORS 
 
 Ingestion screening detects certain hidden text, injection signals, credentials, and configurable PII; it does not guarantee that all malicious content is detected. Review access controls, retention, secrets rotation, and backup restoration before launch. See [deployment](deploy.md).
 
+## Text-to-SQL
+
+`/query/sql` requires `RAG_API_KEY`, `RAG_TEXT2SQL_DSN` (a PostgreSQL connection string) and `RAG_TEXT2SQL_SCHEMA` (JSON such as `{"reporting.sales":["id","amount"]}`). Configure these as process environment variables. Use a dedicated read-only role on a replica with access only to approved views and columns; restrict network access and database function privileges. The schema list guides generation and restricts table names, but column and row access must be enforced by PostgreSQL privileges and policies. All API-key holders share this database identity: do not enable it for tenants requiring different row access. Schema and questions are sent to the LLM provider; SQL results are returned to the caller. `RAG_REDACT_ANSWERS=true` applies pattern-based redaction to response text. Use approved database views and privileges to control exposure of sensitive data of every type.
+
+The service accepts one SELECT over schema-qualified allowlisted tables, rejects subqueries, CTEs and most functions, starts a read-only transaction with a five-second statement timeout, and returns at most 100 rows. These checks are defense in depth, not a sandbox for an untrusted database or a guarantee against expensive queries, side effects of privileged functions/operators, sensitive data exposure, or incorrect SQL. Audit records contain a SQL hash and row count, not SQL or result values; callers receive the generated SQL for review. There is no confidence scoring or approval workflow.
 
 ## Known dependency advisories
 
