@@ -120,7 +120,7 @@ async function refreshStats(){
   $('stats').textContent='';
   try{
     const s=await request('/stats',{headers:headers(undefined,vectorBackend.value)});
-    if(requestId===statsRequest)$('stats').textContent=`${s.chunks_in_store} chunks ? ${s.llm_model}`;
+    if(requestId===statsRequest)$('stats').textContent=`${s.chunks_in_store} chunks · ${s.llm_model}`;
   }catch(error){
     if(requestId===statsRequest)$('stats').textContent=error.message;
   }
