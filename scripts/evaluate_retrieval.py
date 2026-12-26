@@ -68,6 +68,7 @@ class Evaluation:
         # Its own store, always embedded and empty, so results never depend on what's indexed.
         self.pipeline.config = settings.model_copy(
             update={
+                "vector_backend": "chroma",
                 "chroma_path": workdir / "chroma",
                 "chroma_host": None,
                 "chroma_port": None,

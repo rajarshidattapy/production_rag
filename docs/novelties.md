@@ -4,7 +4,7 @@ This page records implemented capabilities that distinguish the current RAG serv
 
 ## Retrieval and answers
 
-- Dense vector retrieval with optional BM25 hybrid retrieval and cross-encoder reranking.
+- Selectable ChromaDB or pgvector dense retrieval with optional BM25 hybrid retrieval and cross-encoder reranking.
 - Page-aware PDF retrieval, with citations carrying source, passage preview, score, and page when available.
 - Context screening for hidden text, prompt-injection signals, credentials, and configurable PII handling.
 - Optional self-healing: verify an answer, classify failures, retry retrieval or generation, and abstain when evidence remains insufficient.
@@ -13,7 +13,7 @@ This page records implemented capabilities that distinguish the current RAG serv
 ## Product and operations
 
 - Synchronous and durable asynchronous ingestion, with RabbitMQ-backed jobs, progress, cancellation, and retry.
-- Browser chat UI, persisted account/chat history, and a read-only MCP interface.
+- Browser chat UI, PostgreSQL-backed accounts, chats, ingestion status, and prompt versions, and a read-only MCP interface.
 - Corpus- and owner-scoped golden-dataset evaluation for answer quality, retrieval metrics, and baseline-versus-healed comparisons.
 - Prometheus metrics plus OpenTelemetry traces and metrics exported through OTLP.
 - OpenAI-, Anthropic-, and OpenRouter-compatible generation paths, with request usage tracking and retry handling.

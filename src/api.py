@@ -1,6 +1,6 @@
 """FastAPI application exposing the RAG pipeline as a long-lived HTTP service.
 
-Running this app keeps the embedding model and Chroma client warm in memory,
+Running this app keeps the embedding model and retrieval pipeline warm in memory,
 avoiding the per-CLI-invocation cold start incurred by scripts/*.py.
 
 Run locally with:
@@ -22,7 +22,7 @@ import uuid
 from collections.abc import AsyncGenerator, AsyncIterator
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
 import anthropic
 import openai
@@ -43,7 +43,9 @@ from starlette.routing import Route
 
 from src import audit
 from src.chat.store import AccountLockedError, ChatStore, User, UsernameTakenError
+from src.config import VectorBackend
 from src.config import settings as _settings
+from src.database import PostgresUnavailableError, check_postgres
 from src.generation.citations import CitationFormatter
 from src.healing.metrics import HEALING_REGISTRY
 from src.ingestion import screening
@@ -297,10 +299,15 @@ app.add_middleware(
     allow_origins=_cors_origins,
     allow_credentials=False,
     allow_methods=["GET", "POST"],
-    allow_headers=["Accept", "Accept-Language", "Content-Type"],
+    allow_headers=["Accept", "Accept-Language", "Content-Type", "X-RAG-Vector-Backend"],
 )
 # Added last, so it wraps the others and sees the X-Request-ID they set.
 app.add_middleware(audit.AuditMiddleware)
+
+
+@app.exception_handler(PostgresUnavailableError)
+async def _postgres_unavailable_handler(_request: Request, _exc: PostgresUnavailableError):
+    return JSONResponse(status_code=503, content={"detail": "PostgreSQL unavailable."})
 
 
 @app.exception_handler(VectorStoreUnavailableError)
@@ -352,14 +359,18 @@ for _provider_sdk in (openai, anthropic):
     app.add_exception_handler(_provider_sdk.APIConnectionError, _upstream_connection_handler)
     app.add_exception_handler(_provider_sdk.APIStatusError, _upstream_status_handler)
 
-# Module-level singleton, constructed lazily on first use so that /healthz
-# does not force-load the embedding model or Chroma client.
+# Build only the pipelines requested, with independent vector stores and BM25 indexes.
+BackendHeader = Annotated[VectorBackend | None, Header(alias="X-RAG-Vector-Backend")]
 _pipeline: Any = None
+_backend_pipelines: dict[VectorBackend, Any] = {}
+_pipeline_lock = threading.Lock()
 
 
-def _build_pipeline() -> Any:
+def _build_pipeline(backend: VectorBackend | None = None) -> Any:
     """Build the pipeline, instrumented with OpenTelemetry when MONITOR_ENABLED=true."""
     pipeline = RAGPipeline()
+    if backend is not None:
+        pipeline.config = _settings.model_copy(update={"vector_backend": backend})
 
     from src.monitoring.config import settings as monitoring_settings
 
@@ -375,12 +386,17 @@ def _build_pipeline() -> Any:
     )
 
 
-def get_pipeline() -> Any:
-    """Return the shared pipeline instance, constructing it on first use."""
+def get_pipeline(backend: VectorBackend | None = None) -> Any:
+    """Return the lazily initialized pipeline for the requested backend."""
     global _pipeline
-    if _pipeline is None:
-        _pipeline = _build_pipeline()
-    return _pipeline
+    with _pipeline_lock:
+        if backend is None or backend == _settings.vector_backend:
+            if _pipeline is None:
+                _pipeline = _build_pipeline()
+            return _pipeline
+        if backend not in _backend_pipelines:
+            _backend_pipelines[backend] = _build_pipeline(backend)
+        return _backend_pipelines[backend]
 
 
 def _query_timeout() -> float | None:
@@ -395,7 +411,9 @@ def reset_pipeline() -> None:
     ``settings.chroma_path``) after this module has already been imported.
     """
     global _pipeline
-    _pipeline = None
+    with _pipeline_lock:
+        _pipeline = None
+        _backend_pipelines.clear()
 
 
 class HealthResponse(BaseModel):
@@ -450,6 +468,7 @@ class IngestFailure(BaseModel):
 class IngestJobStatusResponse(BaseModel):
     job_id: str
     status: str
+    vector_backend: VectorBackend | None = None
     chunks_ingested: int | None = None
     total_chunks: int | None = None
     error: str | None = None
@@ -484,6 +503,7 @@ class CitationResponse(BaseModel):
     text_snippet: str
     score: float
     page: int | None = None
+    vector_backend: VectorBackend | None = None
 
 
 class ChunkResponse(BaseModel):
@@ -555,7 +575,7 @@ _models_warm = threading.Event()
 def _warm_up_models() -> dict[str, float]:
     """Load every model and run it once. Safe to repeat: loaded models are reused.
 
-    Needs no database, so a slow-starting Chroma doesn't stop the models from loading.
+    Model loading can proceed while the vector database starts.
     """
     from src.pipeline import _detect_language
     from src.retrieval.vector_store import _ChromaEmbeddingFunction
@@ -586,7 +606,7 @@ def _warm_up_search_indexes() -> dict[str, float]:
         try:
             pipeline._get_hybrid_retriever(lang)
         except Exception as exc:
-            # Chroma may still be starting. Requests will build the index on first use.
+            # The vector database may still be starting. Requests can build the index later.
             logger.warning("Could not warm up the %s search index: %s", lang, exc)
             continue
         timings[f"search_index_{lang}"] = time.perf_counter() - start
@@ -617,6 +637,7 @@ def _warm_up() -> None:
 def readyz() -> HealthResponse:
     """Readiness probe: models loaded, the database reachable, and the search indexes open."""
     try:
+        check_postgres(_settings.postgres_dsn)
         if not _models_warm.is_set():
             _warm_up_models()
         if _settings.redis_url:
@@ -637,10 +658,9 @@ def readyz() -> HealthResponse:
 
 
 @app.get("/stats", response_model=StatsResponse, dependencies=[_auth])
-def stats() -> dict[str, Any]:
+def stats(vector_backend: BackendHeader = None) -> dict[str, Any]:
     """Return pipeline statistics, constructing the pipeline if needed."""
-    pipeline = get_pipeline()
-    return pipeline.stats()
+    return get_pipeline(vector_backend).stats()
 
 
 @app.get("/metrics", dependencies=[_auth])
@@ -659,9 +679,12 @@ def _outgoing(text: str) -> str:
     return screening.redact(text, credentials=True, pii=True)[0]
 
 
-def _citation_dicts(citations: list[Any]) -> list[dict[str, Any]]:
+def _citation_dicts(
+    citations: list[Any], backend: VectorBackend | None = None
+) -> list[dict[str, Any]]:
+    backend_field = {"vector_backend": backend} if backend is not None else {}
     return [
-        {**c, "text_snippet": _outgoing(c["text_snippet"])}
+        {**c, **backend_field, "text_snippet": _outgoing(c["text_snippet"])}
         for c in CitationFormatter.to_dict(citations)
     ]
 
@@ -703,10 +726,8 @@ def _resolve_ingest_source(source: str) -> Path:
             detail=f"Path must be inside the configured data directory ({allowed_root}).",
         ) from None
 
-    # The account database lives in the data directory too. A single file loads as text
-    # whatever its extension, which would make password hashes and private chats searchable.
-    chat_db = Path(_settings.chat_db_file).resolve()
-    if source_path.parent == chat_db.parent and source_path.name.startswith(chat_db.name):
+    # Legacy database backups may still be in data/ during an upgrade.
+    if source_path.name.lower().startswith(("chat.db", "prompts.db")):
         raise HTTPException(status_code=400, detail="This path cannot be ingested.")
 
     if not source_path.exists():
@@ -777,7 +798,11 @@ async def upload_pdf(
 
 
 @app.post("/ingest", response_model=IngestResponse, dependencies=[_auth])
-async def ingest(request: IngestRequest, rag_session: str | None = Cookie(None)) -> IngestResponse:
+async def ingest(
+    request: IngestRequest,
+    rag_session: str | None = Cookie(None),
+    vector_backend: BackendHeader = None,
+) -> IngestResponse:
     """Ingest documents from a file or directory into the vector store.
 
     Blocks for the full duration of ingestion. For large corpora that risk
@@ -786,7 +811,7 @@ async def ingest(request: IngestRequest, rag_session: str | None = Cookie(None))
     """
     _refuse_reset_unless_allowed(request.reset)
     source_path = _resolve_ingest_source(request.source)
-    pipeline = get_pipeline()
+    pipeline = get_pipeline(vector_backend)
     user = await asyncio.to_thread(_user_for_session, rag_session)
 
     audit.note(source=_audit_source(source_path), reset=request.reset)
@@ -823,10 +848,10 @@ _UPLOAD_PREFIX_RE = re.compile(r"^[0-9a-f]{32}_")
 def get_ingest_job_store() -> IngestJobStore:
     """Return the durable store shared by API and indexing worker processes."""
     global _ingest_job_store
-    path = Path(_settings.chat_db_file)
+    dsn = _settings.postgres_dsn
     with _ingest_job_store_lock:
-        if _ingest_job_store is None or _ingest_job_store.path != path:
-            _ingest_job_store = IngestJobStore(path, max_jobs=_INGEST_JOBS_MAX)
+        if _ingest_job_store is None or _ingest_job_store.dsn != dsn:
+            _ingest_job_store = IngestJobStore(dsn, max_jobs=_INGEST_JOBS_MAX)
         _ingest_job_store.max_jobs = _INGEST_JOBS_MAX
         return _ingest_job_store
 
@@ -931,7 +956,7 @@ def _run_ingest_job(job_id: str, shutdown: threading.Event | None = None) -> str
             return status
 
         _record_ingest_job(job_id, status="running", error=None)
-        pipeline = get_pipeline()
+        pipeline = get_pipeline(job.get("vector_backend"))
         if job.get("reset"):
             pipeline.reset()
         chunks_ingested = pipeline.ingest(
@@ -964,13 +989,20 @@ def _publish_ingest_job(job_id: str) -> None:
     publish_job(_settings.rabbitmq_url, _settings.ingest_queue_name, job_id)
 
 
-def _enqueue_ingest_job(source_path: Path, reset: bool = False, **fields: Any) -> str:
+def _enqueue_ingest_job(
+    source_path: Path,
+    reset: bool = False,
+    *,
+    vector_backend: VectorBackend | None = None,
+    **fields: Any,
+) -> str:
     job_id = str(uuid.uuid4())
     _record_ingest_job(
         job_id,
         status="pending",
         source=str(source_path),
         reset=reset,
+        vector_backend=vector_backend or _settings.vector_backend,
         created_at=time.time(),
         **fields,
     )
@@ -1002,7 +1034,9 @@ def _job_for_requester(job_id: str, rag_session: str | None) -> dict[str, Any]:
 
 @app.post("/ingest/async", response_model=IngestJobResponse, status_code=202, dependencies=[_auth])
 async def ingest_async(
-    request: AsyncIngestRequest, rag_session: str | None = Cookie(None)
+    request: AsyncIngestRequest,
+    rag_session: str | None = Cookie(None),
+    vector_backend: BackendHeader = None,
 ) -> IngestJobResponse:
     """Enqueue ingestion as a background job and return immediately.
 
@@ -1027,6 +1061,7 @@ async def ingest_async(
         _enqueue_ingest_job,
         source_path,
         reset=request.reset,
+        vector_backend=vector_backend,
         label=request.label or source_path.name,
         user_id=user.id if user else None,
         chat_id=request.chat_id,
@@ -1070,6 +1105,7 @@ def retry_ingest_job(job_id: str, rag_session: str | None = Cookie(None)) -> Ing
         raise HTTPException(status_code=409, detail="Only a job that didn't finish can be rerun.")
     new_id = _enqueue_ingest_job(
         _resolve_ingest_source(job["source"]),
+        vector_backend=job.get("vector_backend"),
         label=job.get("label"),
         user_id=job.get("user_id"),
         chat_id=job.get("chat_id"),
@@ -1088,7 +1124,10 @@ def retry_ingest_job(job_id: str, rag_session: str | None = Cookie(None)) -> Ing
     dependencies=[_auth],
 )
 async def query(
-    request: QueryRequest, response: Response, rag_session: str | None = Cookie(None)
+    request: QueryRequest,
+    response: Response,
+    rag_session: str | None = Cookie(None),
+    vector_backend: BackendHeader = None,
 ) -> QueryResponse:
     """Answer a question using the RAG pipeline.
 
@@ -1104,7 +1143,7 @@ async def query(
     owners_token = retrieval_owners.set(await asyncio.to_thread(_visible_owners, rag_session))
 
     try:
-        pipeline = get_pipeline()
+        pipeline = get_pipeline(vector_backend)
         healing: HealingResponse | None = None
 
         try:
@@ -1138,15 +1177,7 @@ async def query(
             raise HTTPException(status_code=504, detail="The query timed out.") from exc
 
         citation_responses = [
-            CitationResponse(
-                chunk_id=c["chunk_id"],
-                source=c["source"],
-                filename=c["filename"],
-                text_snippet=c["text_snippet"],
-                score=c["score"],
-                page=c.get("page"),
-            )
-            for c in _citation_dicts(citations)
+            CitationResponse(**c) for c in _citation_dicts(citations, vector_backend)
         ]
         answer = _outgoing(answer)
 
@@ -1163,9 +1194,13 @@ async def query(
 
 
 @app.get("/chunks/{chunk_id}", response_model=ChunkResponse, dependencies=[_auth])
-def get_chunk(chunk_id: str, rag_session: str | None = Cookie(None)) -> ChunkResponse:
+def get_chunk(
+    chunk_id: str,
+    rag_session: str | None = Cookie(None),
+    vector_backend: BackendHeader = None,
+) -> ChunkResponse:
     """Return the full text of a passage, for expanding a citation's short ``text_snippet``."""
-    chunk = get_pipeline().get_chunk(chunk_id)
+    chunk = get_pipeline(vector_backend).get_chunk(chunk_id)
     if chunk is None or chunk["metadata"].get("owner") not in _visible_owners(rag_session):
         raise HTTPException(
             status_code=404, detail="This passage is no longer in the document store."
@@ -1188,12 +1223,12 @@ _auth_limiter = build_attempt_limiter(
 
 
 def get_chat_store() -> ChatStore:
-    """Return the shared store, reopening it if the configured path has changed."""
+    """Return the shared store, reopening it if the configured DSN has changed."""
     global _chat_store
     with _chat_store_lock:
-        path = Path(_settings.chat_db_file)
-        if _chat_store is None or _chat_store.path != path:
-            _chat_store = ChatStore(path)
+        dsn = _settings.postgres_dsn
+        if _chat_store is None or _chat_store.dsn != dsn:
+            _chat_store = ChatStore(dsn)
         return _chat_store
 
 
@@ -1458,6 +1493,7 @@ async def send_chat_message(
     response: Response,
     user: User = _signed_in,
     rag_session: str | None = Cookie(None),
+    vector_backend: BackendHeader = None,
 ) -> ChatTurnResponse:
     """Ask a question in a chat and save it with its answer.
 
@@ -1473,7 +1509,10 @@ async def send_chat_message(
     asked = body.question.strip()
     standalone = await _standalone_question(asked, existing["messages"])
     result = await query(
-        body.model_copy(update={"question": standalone}), response, rag_session=rag_session
+        body.model_copy(update={"question": standalone}),
+        response,
+        rag_session=rag_session,
+        vector_backend=vector_backend,
     )
 
     chat = await asyncio.to_thread(
@@ -1513,7 +1552,9 @@ async def _next_event(events: AsyncGenerator[tuple[str, Any], None]) -> tuple[st
 
 @app.post("/query/stream", dependencies=[_auth])
 async def query_stream(
-    request: QueryRequest, rag_session: str | None = Cookie(None)
+    request: QueryRequest,
+    rag_session: str | None = Cookie(None),
+    vector_backend: BackendHeader = None,
 ) -> StreamingResponse:
     """Answer a question and stream tokens via Server-Sent Events (SSE).
 
@@ -1537,7 +1578,7 @@ async def query_stream(
              -d '{"question": "What is RAG?", "use_hybrid": true}'
     """
     audit.note(question_chars=len(request.question), self_heal=_healing_requested(request))
-    pipeline = get_pipeline()
+    pipeline = get_pipeline(vector_backend)
     timeout = _query_timeout()
     owners = await asyncio.to_thread(_visible_owners, rag_session)
 
@@ -1580,7 +1621,7 @@ async def query_stream(
                 async for sse_line in _yield_chunked_tokens(result.answer):
                     yield sse_line
                 yield f"data: {json.dumps({'healing': _healing_payload(result.info)})}\n\n"
-                citation_dicts = _citation_dicts(result.citations)
+                citation_dicts = _citation_dicts(result.citations, vector_backend)
                 yield f"data: {json.dumps({'citations': citation_dicts})}\n\n"
                 return
 
@@ -1598,7 +1639,7 @@ async def query_stream(
                 )
                 async for sse_line in _yield_chunked_tokens(answer):
                     yield sse_line
-                yield f"data: {json.dumps({'citations': _citation_dicts(citations)})}\n\n"
+                yield f"data: {json.dumps({'citations': _citation_dicts(citations, vector_backend)})}\n\n"
                 return
 
             events = pipeline.stream_answer(
@@ -1617,7 +1658,7 @@ async def query_stream(
                     yield f"data: {json.dumps({'token': value})}\n\n"
                 elif kind == "citations":
                     # Emit citations as final structured event
-                    citation_dicts = _citation_dicts(value)
+                    citation_dicts = _citation_dicts(value, vector_backend)
                     yield f"data: {json.dumps({'citations': citation_dicts})}\n\n"
 
         except ValueError as exc:

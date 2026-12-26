@@ -192,8 +192,9 @@ class TestApi:
         store = api_app.get_chat_store()
         with store._connect() as conn:
             saved = conn.execute("SELECT citations FROM messages WHERE role='assistant'").fetchone()
-        assert TAIL not in saved[0]
-        assert json.loads(saved[0])[0]["text_snippet"].endswith("…")
+        assert saved is not None
+        assert TAIL not in saved["citations"]
+        assert json.loads(saved["citations"])[0]["text_snippet"].endswith("…")
 
     def test_imported_citations_keep_the_text_they_came_with(self, client: TestClient) -> None:
         # The browser may hold the only remaining copy of a passage from a removed document.

@@ -30,6 +30,7 @@ import sys
 import tempfile
 import threading
 import time
+import uuid
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -209,9 +210,10 @@ def serve_api(port: int) -> None:
 
 
 class Harness:
-    def __init__(self, tmp: Path, llm: FakeLLM) -> None:
+    def __init__(self, tmp: Path, llm: FakeLLM, postgres_dsn: str) -> None:
         self.tmp = tmp
         self.llm = llm
+        self.postgres_dsn = postgres_dsn
         self.chroma_port = free_port()
         self.chroma_dir = tmp / "chroma_server"
         self.chroma: subprocess.Popen | None = None
@@ -257,6 +259,8 @@ class Harness:
             ANONYMIZED_TELEMETRY="False",
             NO_PROXY="127.0.0.1",
             RAG_DATA_DIR=str(data_dir),
+            RAG_POSTGRES_DSN=self.postgres_dsn,
+            RAG_VECTOR_BACKEND="chroma",
             RAG_CHROMA_PATH=str(data_dir / "chroma_db"),
             RAG_CHROMA_HOST="127.0.0.1",
             RAG_CHROMA_PORT=str(self.chroma_port),
@@ -336,10 +340,19 @@ def load_test(call) -> tuple[dict[str, int], float, float, float]:
 
 def run(out: str | None) -> None:
     import httpx
+    import psycopg
+    from psycopg import sql
+    from psycopg.conninfo import make_conninfo
+
+    test_dsn = os.environ.get("RAG_TEST_POSTGRES_DSN")
+    if not test_dsn:
+        raise SystemExit("Set RAG_TEST_POSTGRES_DSN to a dedicated test PostgreSQL database.")
 
     tmp = Path(tempfile.mkdtemp(prefix="rag_drill_"))
     llm = FakeLLM()
-    h = Harness(tmp, llm)
+    schema = f"drill_{uuid.uuid4().hex}"
+    identifier = sql.Identifier(schema)
+    h = Harness(tmp, llm, make_conninfo(test_dsn, options=f"-c search_path={schema},public"))
     client = httpx.Client(timeout=120)
     data_a, data_b = tmp / "data_a", tmp / "data_b"
     data_b.mkdir(parents=True)
@@ -353,6 +366,8 @@ def run(out: str | None) -> None:
         return client.post(f"{base}/query", json=body, timeout=timeout)
 
     try:
+        with psycopg.connect(test_dsn, connect_timeout=5) as conn:
+            conn.execute(sql.SQL("CREATE SCHEMA {}").format(identifier))
         # ---- API starts while the database is down --------------------------------
         api_a = h.start_api(port_a, data_a)
         wait_healthy(client, a)
@@ -626,6 +641,8 @@ def run(out: str | None) -> None:
                     pass
         llm.stop()
         shutil.rmtree(tmp, ignore_errors=True)
+        with psycopg.connect(test_dsn, connect_timeout=5) as conn:
+            conn.execute(sql.SQL("DROP SCHEMA IF EXISTS {} CASCADE").format(identifier))
 
     h.check(
         "Isolation", "LLM calls reached the local fake", "more than 0", str(llm.hits), llm.hits > 0

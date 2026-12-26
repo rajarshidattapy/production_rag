@@ -56,7 +56,7 @@ def test_compose_chroma_service_matches_the_image() -> None:
     assert "chromadb/chroma:latest" not in text
     chroma = text[text.index("chroma:") : text.index("  api:")]
     healthcheck = re.search(r"^\s*test: (.*)$", chroma, re.M)
-    assert healthcheck, "the api service waits on this healthcheck"
+    assert healthcheck, "Compose needs a Chroma service healthcheck"
     assert "curl" not in healthcheck[1], "the Chroma image does not contain curl"
     assert "/api/v1" not in healthcheck[1], "/api/v1 returns 410 on Chroma 1.x"
 
@@ -193,7 +193,7 @@ def test_connection_loss_mid_call_returns_503(
 def test_readyz_detects_an_outage_after_startup(
     api, client: TestClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setitem(sys.modules, "sentence_transformers", MagicMock())
+    monkeypatch.setattr(api._models_warm, "is_set", lambda: True)
     pipeline = api.get_pipeline()
     assert client.get("/readyz").status_code == 200
 

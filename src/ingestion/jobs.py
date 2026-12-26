@@ -1,6 +1,6 @@
 """Durable ingest-job state shared by API and worker processes.
 
-RabbitMQ owns delivery; SQLite owns the user-visible job record. Keeping those
+RabbitMQ owns delivery; PostgreSQL owns the user-visible job record. Keeping those
 responsibilities separate lets API replicas poll and cancel work without sharing
 Python memory with the indexing worker.
 """
@@ -8,21 +8,20 @@ Python memory with the indexing worker.
 from __future__ import annotations
 
 import json
-import os
-import sqlite3
 import time
-from collections.abc import Iterator
-from contextlib import contextmanager
-from pathlib import Path
 from typing import Any
+
+from psycopg import Connection
+
+from src.database import Row, connect, initialize_schema
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS ingest_jobs (
     id TEXT PRIMARY KEY,
     status TEXT NOT NULL,
     user_id TEXT,
-    created_at REAL NOT NULL,
-    updated_at REAL NOT NULL,
+    created_at DOUBLE PRECISION NOT NULL,
+    updated_at DOUBLE PRECISION NOT NULL,
     payload TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_ingest_jobs_user_created
@@ -31,34 +30,23 @@ CREATE INDEX IF NOT EXISTS idx_ingest_jobs_user_created
 
 
 class IngestJobStore:
-    """Small process-safe job store backed by the existing application SQLite file."""
+    """Durable job records shared across API and worker instances."""
 
-    def __init__(self, path: Path | str, *, max_jobs: int = 500) -> None:
-        self.path = Path(path)
+    def __init__(self, dsn: str | None, *, max_jobs: int = 500) -> None:
+        self.dsn = dsn
         self.max_jobs = max_jobs
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        os.close(os.open(self.path, os.O_CREAT | os.O_RDWR, 0o600))
-        with self._connect() as connection:
-            connection.execute("PRAGMA journal_mode = WAL")
-            connection.executescript(_SCHEMA)
+        initialize_schema(dsn, _SCHEMA)
 
-    @contextmanager
-    def _connect(self) -> Iterator[sqlite3.Connection]:
-        connection = sqlite3.connect(self.path, timeout=30.0)
-        connection.row_factory = sqlite3.Row
-        try:
-            with connection:
-                yield connection
-        finally:
-            connection.close()
+    def _connect(self):
+        return connect(self.dsn)
 
     def put(self, job_id: str, **fields: Any) -> dict[str, Any]:
         """Atomically merge fields into a job, preserving concurrent cancellation flags."""
         now = time.time()
         with self._connect() as connection:
-            connection.execute("BEGIN IMMEDIATE")
+            connection.execute("LOCK TABLE ingest_jobs IN SHARE ROW EXCLUSIVE MODE")
             row = connection.execute(
-                "SELECT payload FROM ingest_jobs WHERE id = ?", (job_id,)
+                "SELECT payload FROM ingest_jobs WHERE id = %s", (job_id,)
             ).fetchone()
             record = json.loads(row["payload"]) if row else {}
             record.update(fields)
@@ -69,7 +57,7 @@ class IngestJobStore:
             connection.execute(
                 """
                 INSERT INTO ingest_jobs (id, status, user_id, created_at, updated_at, payload)
-                VALUES (?, ?, ?, ?, ?, ?)
+                VALUES (%s, %s, %s, %s, %s, %s)
                 ON CONFLICT(id) DO UPDATE SET
                     status = excluded.status,
                     user_id = excluded.user_id,
@@ -89,9 +77,11 @@ class IngestJobStore:
             self._prune(connection)
         return record
 
-    def _prune(self, connection: sqlite3.Connection) -> None:
+    def _prune(self, connection: Connection[Row]) -> None:
         """Bound terminal history without ever dropping queued or running work."""
-        count = connection.execute("SELECT COUNT(*) FROM ingest_jobs").fetchone()[0]
+        row = connection.execute("SELECT count(*) AS count FROM ingest_jobs").fetchone()
+        assert row is not None
+        count = row["count"]
         excess = max(count - self.max_jobs, 0)
         if excess == 0:
             return
@@ -101,7 +91,7 @@ class IngestJobStore:
                 SELECT id FROM ingest_jobs
                 WHERE status NOT IN ('pending', 'running')
                 ORDER BY created_at ASC
-                LIMIT ?
+                LIMIT %s
             )
             """,
             (excess,),
@@ -110,7 +100,7 @@ class IngestJobStore:
     def get(self, job_id: str) -> dict[str, Any] | None:
         with self._connect() as connection:
             row = connection.execute(
-                "SELECT payload FROM ingest_jobs WHERE id = ?", (job_id,)
+                "SELECT payload FROM ingest_jobs WHERE id = %s", (job_id,)
             ).fetchone()
         return json.loads(row["payload"]) if row else None
 
@@ -119,9 +109,9 @@ class IngestJobStore:
             rows = connection.execute(
                 """
                 SELECT id, payload FROM ingest_jobs
-                WHERE user_id = ?
+                WHERE user_id = %s
                 ORDER BY created_at DESC
-                LIMIT ?
+                LIMIT %s
                 """,
                 (user_id, limit),
             ).fetchall()
@@ -129,4 +119,4 @@ class IngestJobStore:
 
     def delete(self, job_id: str) -> None:
         with self._connect() as connection:
-            connection.execute("DELETE FROM ingest_jobs WHERE id = ?", (job_id,))
+            connection.execute("DELETE FROM ingest_jobs WHERE id = %s", (job_id,))

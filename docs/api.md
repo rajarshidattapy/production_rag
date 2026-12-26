@@ -11,7 +11,7 @@ When `RAG_API_KEY` is set, send `Authorization: Bearer <key>` to protected endpo
 | Method | Path | Purpose |
 | --- | --- | --- |
 | GET | `/healthz` | Liveness; does not initialize heavy models. |
-| GET | `/readyz` | Readiness: models, database, and search indexes are available. |
+| GET | `/readyz` | Readiness checks PostgreSQL, configured Redis, models, and the selected vector backend. |
 | GET | `/stats` | Pipeline and store statistics. |
 | GET | `/metrics` | Prometheus-format application metrics. |
 | GET | `/` | Browser UI. |
@@ -34,6 +34,10 @@ When `RAG_API_KEY` is set, send `Authorization: Bearer <key>` to protected endpo
 | GET | `/chunks/{chunk_id}` | Fetch the full passage behind a citation preview. |
 
 `/query` and `/query/stream` accept a question plus optional retrieval controls: `top_k`, `use_hybrid`, `use_reranker`, and `self_heal`. Responses contain `answer` and `citations`; healed requests may also contain `healing` metadata. The API returns `X-Request-ID` on responses and usage headers where available.
+
+### Vector database selection
+
+Send `X-RAG-Vector-Backend: chroma` or `X-RAG-Vector-Backend: pgvector` to `/stats`, `/ingest`, `/ingest/async`, `/query`, `/query/stream`, `/chats/{chat_id}/messages`, or `/chunks/{chunk_id}`. The header selects the database for that request. Omitting it uses the server default. Jobs remember their original selection during retries. Citations returned for an explicit selection include `vector_backend`; send that value in the header when opening a passage.
 
 ## Accounts and chats
 

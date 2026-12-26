@@ -1,5 +1,6 @@
 # Deployment
 
+`enable-vector.sql` initializes pgvector in the shared PostgreSQL service.
 The shared `Dockerfile` and `docker-compose.yml` support Docker and Podman.
 `podman-compose.override.yml` configures the rootless Podman user mapping.
 Follow the [local deployment guide](../../docs/deploy.md#local-compose) from

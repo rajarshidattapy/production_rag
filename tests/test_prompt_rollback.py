@@ -14,8 +14,8 @@ from src.prompt_catalog import DEFAULT_SYSTEM, PROMPT_FIELDS, sync_builtin_promp
 from src.prompt_management import PromptStore, PromptValidationError, prompt_hash
 
 
-def test_new_version_is_immutable_and_does_not_activate_itself(tmp_path: Path) -> None:
-    store = PromptStore(tmp_path / "prompts.db")
+def test_new_version_is_immutable_and_does_not_activate_itself(postgres_dsn: str) -> None:
+    store = PromptStore(postgres_dsn)
     first = "First prompt.\n{context}"
     second = "Second prompt.\n{context}"
 
@@ -27,19 +27,18 @@ def test_new_version_is_immutable_and_does_not_activate_itself(tmp_path: Path) -
     assert {version.prompt for version in store.versions(DEFAULT_SYSTEM)} == {first, second}
 
 
-def test_activate_and_rollback_are_immediate_and_audited(tmp_path: Path) -> None:
-    path = tmp_path / "prompts.db"
-    store = PromptStore(path)
+def test_activate_and_rollback_are_immediate_and_audited(postgres_dsn: str) -> None:
+    store = PromptStore(postgres_dsn)
     first_hash = store.register(DEFAULT_SYSTEM, "Good {context}", ("context",), actor="deploy")
     bad_hash = store.register(DEFAULT_SYSTEM, "Bad {context}", ("context",), actor="deploy")
 
     store.activate(DEFAULT_SYSTEM, bad_hash[:12], ("context",), actor="alice")
     # A separate store simulates another API process observing the active pointer.
-    assert PromptStore(path).current(DEFAULT_SYSTEM).hash == bad_hash  # type: ignore[union-attr]
+    assert PromptStore(postgres_dsn).current(DEFAULT_SYSTEM).hash == bad_hash  # type: ignore[union-attr]
 
     restored = store.rollback(DEFAULT_SYSTEM, ("context",), actor="bob")
     assert restored == first_hash
-    assert PromptStore(path).current(DEFAULT_SYSTEM).prompt == "Good {context}"  # type: ignore[union-attr]
+    assert PromptStore(postgres_dsn).current(DEFAULT_SYSTEM).prompt == "Good {context}"  # type: ignore[union-attr]
     history = store.history(DEFAULT_SYSTEM)
     assert [(event.action, event.actor) for event in history[:2]] == [
         ("rollback", "bob"),
@@ -47,16 +46,16 @@ def test_activate_and_rollback_are_immediate_and_audited(tmp_path: Path) -> None
     ]
 
 
-def test_activation_rejects_a_changed_placeholder_contract(tmp_path: Path) -> None:
-    store = PromptStore(tmp_path / "prompts.db")
+def test_activation_rejects_a_changed_placeholder_contract(postgres_dsn: str) -> None:
+    store = PromptStore(postgres_dsn)
     with pytest.raises(PromptValidationError, match="missing context"):
         store.register(DEFAULT_SYSTEM, "No template field", ("context",))
     with pytest.raises(PromptValidationError, match="unexpected question"):
         store.register(DEFAULT_SYSTEM, "{context} {question}", ("context",))
 
 
-def test_all_builtin_runtime_prompts_sync_and_validate(tmp_path: Path) -> None:
-    store = PromptStore(tmp_path / "prompts.db")
+def test_all_builtin_runtime_prompts_sync_and_validate(postgres_dsn: str) -> None:
+    store = PromptStore(postgres_dsn)
     hashes = sync_builtin_prompts(actor="test", store=store)
     assert set(hashes) == set(PROMPT_FIELDS)
     assert len(store.versions()) == len(PROMPT_FIELDS)
@@ -64,9 +63,9 @@ def test_all_builtin_runtime_prompts_sync_and_validate(tmp_path: Path) -> None:
 
 
 def test_generator_uses_activated_prompt_and_rolls_back_without_restart(
-    tmp_path: Path,
+    postgres_dsn: str,
 ) -> None:
-    store = PromptStore(settings.prompt_db_file)
+    store = PromptStore(postgres_dsn)
     built_in_hash = store.register(
         DEFAULT_SYSTEM,
         DEFAULT_SYSTEM_PROMPT,
@@ -102,14 +101,11 @@ def test_generator_uses_activated_prompt_and_rolls_back_without_restart(
 def test_management_cli_registers_activates_and_rolls_back(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    db = tmp_path / "prompts.db"
     candidate = tmp_path / "prompt.txt"
     candidate.write_text("CLI prompt\n{context}", encoding="utf-8")
 
     manage_prompts(
         [
-            "--db",
-            str(db),
             "--actor",
             "release-bot",
             "register",
@@ -119,8 +115,12 @@ def test_management_cli_registers_activates_and_rolls_back(
         ]
     )
     assert "Activated" in capsys.readouterr().out
-    assert PromptStore(db).current(DEFAULT_SYSTEM).hash == prompt_hash(candidate.read_text())  # type: ignore[union-attr]
+    assert PromptStore(settings.postgres_dsn).current(DEFAULT_SYSTEM).hash == prompt_hash(
+        candidate.read_text()
+    )  # type: ignore[union-attr]
 
-    manage_prompts(["--db", str(db), "--actor", "on-call", "rollback", DEFAULT_SYSTEM])
+    manage_prompts(["--actor", "on-call", "rollback", DEFAULT_SYSTEM])
     assert "Rolled back" in capsys.readouterr().out
-    assert PromptStore(db).current(DEFAULT_SYSTEM).prompt == DEFAULT_SYSTEM_PROMPT  # type: ignore[union-attr]
+    assert (
+        PromptStore(settings.postgres_dsn).current(DEFAULT_SYSTEM).prompt == DEFAULT_SYSTEM_PROMPT
+    )  # type: ignore[union-attr]

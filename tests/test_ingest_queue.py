@@ -10,6 +10,7 @@ from unittest.mock import MagicMock
 import pika
 import pytest
 
+from src.database import PostgresUnavailableError
 from src.ingestion.jobs import IngestJobStore
 from src.ingestion.queue import IngestQueueUnavailable, consume_jobs, publish_job
 
@@ -104,8 +105,8 @@ def test_consumer_acknowledges_completion_and_requeues_interruption(
     channel.basic_qos.assert_called_once_with(prefetch_count=1)
 
 
-def test_job_store_merge_preserves_cancel_flag(tmp_path) -> None:
-    store = IngestJobStore(tmp_path / "app.db")
+def test_job_store_merge_preserves_cancel_flag(postgres_dsn: str) -> None:
+    store = IngestJobStore(postgres_dsn)
     store.put("job-1", status="running", source="docs")
     store.put("job-1", cancel_requested=True)
     result = store.put("job-1", files_done=3, chunks_ingested=10)
@@ -113,3 +114,23 @@ def test_job_store_merge_preserves_cancel_flag(tmp_path) -> None:
     assert result["cancel_requested"] is True
     assert result["files_done"] == 3
     assert store.get("job-1") == result
+
+
+def test_worker_waits_for_postgres_before_consuming(monkeypatch: pytest.MonkeyPatch) -> None:
+    from src import worker
+
+    shutdown = Event()
+    check_postgres = MagicMock(side_effect=[PostgresUnavailableError("starting"), None])
+    monkeypatch.setattr(worker, "Event", lambda: shutdown)
+    monkeypatch.setattr(shutdown, "wait", lambda _: None)
+    monkeypatch.setattr(worker.signal, "signal", lambda *_: None)
+    monkeypatch.setattr(worker.settings, "rabbitmq_url", "amqp://test")
+    monkeypatch.setattr(worker, "check_postgres", check_postgres)
+
+    def consume(*_args) -> None:
+        assert check_postgres.call_count == 2
+        shutdown.set()
+
+    monkeypatch.setattr(worker, "consume_jobs", consume)
+    worker.main()
+    assert shutdown.is_set()

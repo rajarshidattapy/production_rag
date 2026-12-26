@@ -1,4 +1,4 @@
-"""ChromaDB vector store wrapper for embedding storage and similarity search."""
+"""Shared embedding and retrieval operations for ChromaDB and pgvector."""
 
 from __future__ import annotations
 
@@ -19,7 +19,9 @@ from chromadb.api.shared_system_client import SharedSystemClient
 from chromadb.config import Settings as ChromaSettings
 from chromadb.errors import InternalError, NotFoundError
 
+from src.database import PostgresUnavailableError, check_postgres
 from src.ingestion.chunker import Chunk
+from src.retrieval.pgvector_store import PgVectorCollection
 from src.shared_state import RedisEmbeddingCache, get_redis_client
 from src.utils.retry import retry_with_backoff
 
@@ -62,7 +64,7 @@ class VectorStoreUnavailableError(RuntimeError):
 
 
 class VectorStore:
-    """A ChromaDB-backed vector store for dense retrieval.
+    """A vector store for dense retrieval.
 
     Manages embedding computation and similarity search over document chunks.
     """
@@ -87,6 +89,8 @@ class VectorStore:
         hnsw_ef_search: int = 200,
         hnsw_max_neighbors: int = 16,
         hnsw_ef_construction: int = 100,
+        backend: str = "chroma",
+        postgres_dsn: str | None = None,
     ) -> None:
         if ingest_batch_size <= 0:
             raise ValueError(f"ingest_batch_size must be positive, got {ingest_batch_size}")
@@ -100,6 +104,9 @@ class VectorStore:
         self.hnsw_ef_search = hnsw_ef_search
         self.hnsw_max_neighbors = hnsw_max_neighbors
         self.hnsw_ef_construction = hnsw_ef_construction
+        self.backend = backend
+        self.postgres_dsn = postgres_dsn
+        self._collection: Any
 
         # Lazy-load embedding function
         shared_cache = None
@@ -115,6 +122,17 @@ class VectorStore:
             query_cache_size=embedding_query_cache_size,
             shared_cache=shared_cache,
         )
+
+        if self.backend == "pgvector":
+            try:
+                self._collection = PgVectorCollection(
+                    postgres_dsn, collection_name, self._embedding_fn
+                )
+            except PostgresUnavailableError as exc:
+                raise VectorStoreUnavailableError(str(exc)) from exc
+            return
+        if self.backend != "chroma":
+            raise ValueError(f"Unsupported vector backend: {self.backend}")
 
         # Initialise ChromaDB client
         if self.chroma_host:
@@ -242,6 +260,12 @@ class VectorStore:
         leaves every other process holding a handle to a collection that no longer exists.
         """
 
+        if self.backend == "pgvector":
+            try:
+                return op(self._collection)
+            except PostgresUnavailableError as exc:
+                raise VectorStoreUnavailableError(str(exc)) from exc
+
         def attempt() -> T:
             self._follow_reopened_client()
             try:
@@ -268,6 +292,12 @@ class VectorStore:
 
     def heartbeat(self) -> None:
         """Raise ``VectorStoreUnavailableError`` unless the database answers right now."""
+        if self.backend == "pgvector":
+            try:
+                check_postgres(self.postgres_dsn)
+            except PostgresUnavailableError as exc:
+                raise VectorStoreUnavailableError(str(exc)) from exc
+            return
         try:
             self._client.heartbeat()
         except (ValueError, httpx.TransportError) as exc:
@@ -330,6 +360,8 @@ class VectorStore:
 
     def _max_batch_size(self) -> int:
         """Return the maximum number of records Chroma accepts per add() call."""
+        if self.backend == "pgvector":
+            return self.ingest_batch_size
         get_max = getattr(self._client, "get_max_batch_size", None)
         if callable(get_max):
             try:
@@ -517,6 +549,9 @@ class VectorStore:
 
     def delete_collection(self) -> None:
         """Delete the entire collection."""
+        if self.backend == "pgvector":
+            self._collection_call(lambda collection: collection.delete())
+            return
 
         def _delete():
             self._client.delete_collection(self.collection_name)

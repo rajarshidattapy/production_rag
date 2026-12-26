@@ -10,6 +10,22 @@ jobs:
   test:
     name: Test (Python ${{ matrix.python-version }})
     runs-on: ubuntu-latest
+    env:
+      RAG_TEST_POSTGRES_DSN: postgresql://rag:rag-test@127.0.0.1:5432/rag
+    services:
+      postgres:
+        image: docker.io/pgvector/pgvector:0.8.2-pg17
+        env:
+          POSTGRES_DB: rag
+          POSTGRES_USER: rag
+          POSTGRES_PASSWORD: rag-test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -h 127.0.0.1 -U rag -d rag"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 12
     strategy:
       fail-fast: false
       matrix:

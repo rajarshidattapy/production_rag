@@ -1,4 +1,20 @@
 services:
+  postgres:
+    image: docker.io/pgvector/pgvector:0.8.2-pg17
+    environment:
+      POSTGRES_DB: rag
+      POSTGRES_USER: rag
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-rag-local-only}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./enable-vector.sql:/docker-entrypoint-initdb.d/10-enable-vector.sql:ro,z
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "rag", "-d", "rag"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+
   rabbitmq:
     image: docker.io/library/rabbitmq:4.2.9-alpine
     container_name: rag-rabbitmq
@@ -62,6 +78,8 @@ services:
     environment:
       - RAG_CHROMA_HOST=chroma
       - RAG_CHROMA_PORT=8000
+      - RAG_VECTOR_BACKEND=${RAG_VECTOR_BACKEND:-chroma}
+      - RAG_POSTGRES_DSN=${RAG_POSTGRES_DSN:-postgresql://rag:rag-local-only@postgres:5432/rag}
       - RAG_REDIS_URL=redis://redis:6379/0
       - RAG_RABBITMQ_URL=${RAG_RABBITMQ_URL:-amqp://rag:rag-local-only@rabbitmq:5672/%2F}
       - RAG_LLM_PROVIDER=${RAG_LLM_PROVIDER:-openai}
@@ -89,7 +107,7 @@ services:
       # keeps keys out of .env and container metadata. Container owner UID 1001, mode 600.
       - ../../secrets:/run/secrets:ro,z
     depends_on:
-      chroma:
+      postgres:
         condition: service_healthy
       redis:
         condition: service_healthy
@@ -114,6 +132,8 @@ services:
     environment:
       - RAG_CHROMA_HOST=chroma
       - RAG_CHROMA_PORT=8000
+      - RAG_VECTOR_BACKEND=${RAG_VECTOR_BACKEND:-chroma}
+      - RAG_POSTGRES_DSN=${RAG_POSTGRES_DSN:-postgresql://rag:rag-local-only@postgres:5432/rag}
       - RAG_REDIS_URL=redis://redis:6379/0
       - RAG_RABBITMQ_URL=${RAG_RABBITMQ_URL:-amqp://rag:rag-local-only@rabbitmq:5672/%2F}
       - RAG_LLM_PROVIDER=${RAG_LLM_PROVIDER:-openai}
@@ -127,7 +147,7 @@ services:
       - ../../data:/app/data:z
       - ../../secrets:/run/secrets:ro,z
     depends_on:
-      chroma:
+      postgres:
         condition: service_healthy
       redis:
         condition: service_healthy
@@ -138,3 +158,4 @@ services:
 
 volumes:
   chroma_data:
+  postgres_data:

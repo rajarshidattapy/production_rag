@@ -15,6 +15,7 @@ data/chroma_db
 data/chroma_server
 data/eval_results
 data/chat.db*
+data/prompts.db*
 *.log
 .env
 .env.local
