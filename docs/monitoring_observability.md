@@ -14,4 +14,4 @@ Pipeline traces cover query, retrieval, reranking, generation, and healing steps
 
 Alert on readiness failures, elevated HTTP 5xx rate, p95 request latency, queue backlog, and sustained self-healing failures or abstentions. Do not use raw questions or documents as Prometheus labels; that would create unbounded cardinality and expose user data.
 
-The checked-in Compose file starts the application, worker, PostgreSQL, RabbitMQ, Redis, and Chroma when enabled. Provision Prometheus, Grafana, and an OTLP collector separately if needed. Review trace attributes and collector access before sending potentially sensitive input or output metadata to a telemetry backend.
+The checked-in Compose file starts the application, worker, PostgreSQL, RabbitMQ, Redis, and Chroma by default. Provision Prometheus, Grafana, and an OTLP collector separately if needed. Review trace attributes and collector access before sending potentially sensitive input or output metadata to a telemetry backend.
