@@ -8,6 +8,20 @@ docker compose -f src/deploy/docker-compose.yml up --build
 
 The deployment definition runs the API, ingestion worker, RabbitMQ, Redis, and supporting services. Provide secrets through environment variables or mounted secret files; never bake `.env` into an image.
 
+## Optional Prometheus and Grafana
+
+Set a unique `GRAFANA_ADMIN_PASSWORD` in your shell or untracked `.env`. If you use the bundled RabbitMQ broker, leave `RAG_RABBITMQ_URL` unset so Compose uses the broker on its network. From the repository root, run:
+
+```bash
+docker compose --env-file .env -f src/deploy/docker-compose.yml --profile observability up --build --scale api=3
+```
+
+Open Grafana at `http://localhost:3000` and sign in as `admin` by default, or use your configured `GRAFANA_ADMIN_USER`. Select **RAG / RAG API - Multi-replica overview**. Grafana uses `GRAFANA_ADMIN_PASSWORD` when initializing its data volume. Rotate the password in Grafana if the volume already exists.
+
+The API uses the first available ports in `RAG_API_PORT_RANGE` (default `8000-8009`). Prometheus and Grafana publish their ports on loopback. The base stack works without Grafana credentials. To use the bundled Kafka broker too, add `--profile kafka` and follow the [Kafka settings](#optional-kafka-ingestion).
+
+See [monitoring](monitoring_observability.md#compose-profile) for scrape credentials and target discovery.
+
 ## Optional Kafka ingestion
 
 RabbitMQ is the default ingestion transport. To use Kafka, set `RAG_INGEST_QUEUE=kafka` for both the API and worker. With the bundled broker, run from the repository root:

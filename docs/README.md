@@ -120,6 +120,8 @@ Copy `.env.example` to `.env`; application settings commonly use the `RAG_` pref
 The separate Text-to-SQL endpoint is disabled until `RAG_TEXT2SQL_DSN`, `RAG_TEXT2SQL_SCHEMA`, and `RAG_API_KEY` are configured. It uses a shared PostgreSQL role, not document owner permissions; read [security](security.md) before enabling it.
 Optional DeepEval answer-correctness scoring can be installed and enabled separately; see [evaluation](evaluation.md).
 
+Use the optional [Prometheus and Grafana profile](deploy.md#optional-prometheus-and-grafana) to monitor multiple API replicas on one Docker host.
+
 ## Guides
 
 - [API reference](api.md)

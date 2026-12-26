@@ -18,7 +18,9 @@ This is a RAG (Retrieval-Augmented Generation) application: it ingests documents
 | `requirements.txt` (requirements.txt)                       | Python dependencies.                                                                                                    |
 | `setup.py` (setup.py) | Package/install definition and optional Text-to-SQL extras for binary and system-linked PostgreSQL drivers.                                                                    |
 | `src/deploy/Dockerfile`                                     | Container image build instructions for the API/worker.                                                                  |
-| `src/deploy/docker-compose.yml`                             | Local multi-service deployment: API, worker, RabbitMQ, Redis, and Chroma.                                      |
+| `src/deploy/docker-compose.yml`                             | Local deployment for the API, worker, RabbitMQ, Redis, and Chroma, with optional Kafka and observability profiles.                                      |
+| [deploy/observability](../deploy/observability) | Prometheus scrape settings, Grafana provisioning, and the multi-replica dashboard. |
+| [tests/test_observability_stack.py](../tests/test_observability_stack.py) | Checks Compose profiles, mount paths, scrape settings, and dashboard queries. |
 | `.env`                        | Local runtime settings and secrets; do not commit/share it.                                                             |
 | `.env.example`        | Example environment configuration; see source settings for the full set.                                                              |
 | `.github`                  | GitHub automation: CI, Docker publishing, dependency updates, supply-chain checks.                                      |

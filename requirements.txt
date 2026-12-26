@@ -46,3 +46,6 @@ mypy>=2.4.0
 
 # Reference BM25 implementation; tests assert src/retrieval/hybrid.py scores identically.
 rank-bm25>=0.2.2
+
+# Validate Compose and Prometheus YAML in the observability stack tests.
+PyYAML>=6.0.3

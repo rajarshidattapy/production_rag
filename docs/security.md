@@ -4,6 +4,10 @@ Use HTTPS, a strong `RAG_API_KEY`, secure session cookies, and restrictive CORS 
 
 Ingestion screening detects certain hidden text, injection signals, credentials, and configurable PII; it does not guarantee that all malicious content is detected. Review access controls, retention, secrets rotation, and backup restoration before launch. See [deployment](deploy.md).
 
+## Observability credentials
+
+Keep the Grafana password and metrics bearer key in your environment or an untracked `.env`. Prometheus writes its key to a private runtime file. If the API uses a mounted secret file, supply the matching value to Prometheus alone through `PROMETHEUS_RAG_API_KEY`. Grafana rejects a blank password and the built-in `admin` password at startup. For an existing volume, rotate the password within Grafana. See [deployment](deploy.md#optional-prometheus-and-grafana) for setup.
+
 ## Kafka ingest
 
 Restrict Kafka topic publishing and group access to trusted service identities. Use TLS and authentication for external brokers. Kafka carries job IDs. The worker reads sources and reset instructions from the shared SQLite record, revalidates the source path, and checks the reset setting before clearing the store. Keep SQLite and the source directory writable only by the service.

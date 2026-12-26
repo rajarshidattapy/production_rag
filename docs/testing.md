@@ -8,6 +8,17 @@ Run the transport tests with:
 
 Set RAG_TEST_KAFKA_BOOTSTRAP to a broker listener reachable from the test process to include the live Kafka round trip. The broker in the [Compose profile](deploy.md#optional-kafka-ingestion) listens on the private Compose network.
 
+## Observability profile
+
+```bash
+python -m pip install -r requirements.txt
+python -m pytest -q tests/test_observability_stack.py
+docker compose -f src/deploy/docker-compose.yml config --quiet
+docker compose -f src/deploy/docker-compose.yml --profile observability --profile kafka config --quiet
+```
+
+Use the [observability profile](deploy.md#optional-prometheus-and-grafana) with bearer authentication enabled for a runtime check. Confirm one healthy scrape target per replica at `http://localhost:9090/targets` and find the stream-failure panel in the provisioned Grafana dashboard.
+
 ## Fast feedback
 
 Install `python -m pip install -e ".[sql]"` before running the full suite or `pytest -q tests/test_text2sql.py`. The SQL tests use a stub PostgreSQL connection and verify authentication and redaction through the HTTP route.
