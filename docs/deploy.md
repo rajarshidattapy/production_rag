@@ -20,6 +20,18 @@ Use both files again when stopping the stack. For a direct Python install, run `
 
 Run one indexing worker. The API and worker must share the same data directory on one host because job records use SQLite and upload paths must resolve in both processes. Use the same embedding model and dimension for the API and worker. Set `RAG_CELERY_VISIBILITY_TIMEOUT_SECONDS` longer than the longest expected job. Drain the existing queue before switching transports.
 
+## Text-to-SQL installation
+
+For a production Python install, provide a C compiler, Python development headers, and PostgreSQL client development headers with `pg_config`. Install `python -m pip install -e ".[sql-system]"` to build Psycopg against system libraries. The local development extra bundles the PostgreSQL client libraries. [Psycopg installation guide](https://www.psycopg.org/psycopg3/docs/basic/install.html)
+
+For a container with SQL support, build the application image with the optional system-linked driver.
+
+```bash
+docker build --build-arg INSTALL_SQL=true -f src/deploy/Dockerfile -t rag-sql .
+```
+
+Supply the [Text-to-SQL settings](security.md) to the resulting container at runtime.
+
 ## Deployment considerations
 
 The checked-in Compose configuration is a local starting point. It publishes the API on port 8000, uses local broker credentials, and does not configure TLS. Before exposing it, change broker credentials, protect the API, put HTTPS in front of it, restrict network access, and test backups and restoration. Size the host using measurements from your workload; the API and worker can load separate models.
@@ -30,6 +42,7 @@ The checked-in Compose configuration is a local starting point. It publishes the
 - Set `RAG_SESSION_COOKIE_SECURE=true` under HTTPS.
 - Use durable volumes for data, Chroma, SQLite, and message-broker state.
 - Configure `RAG_API_KEY`, host validation for MCP, and a restrictive CORS policy.
+- If enabling `/query/sql`, provision a dedicated restricted PostgreSQL role and replica, and configure the schema and connection as described in [security](security.md). All API-key holders share this role.
 - Run the API and worker separately; monitor queue depth and worker health.
 - Scrape Prometheus and export OTLP telemetry before relying on the service operationally.
 

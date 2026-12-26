@@ -2,11 +2,12 @@
 
 ## Fast feedback
 
-Install the Celery extra with `python -m pip install -e ".[celery]"` before running the full suite. Run `pytest -q tests/test_celery_ingestion.py` to check job delivery, unconfirmed publications, and retries with a stub broker and isolated job store.
+Run `python -m pip install -e ".[celery,sql]"` before the full suite. Run `pytest -q tests/test_celery_ingestion.py` to check delivery and retries with a stub broker and isolated job store. The SQL tests use a stub PostgreSQL connection and verify authentication and redaction through the HTTP route.
 
 ```bash
 pytest -q
 pytest -q tests/test_evaluation.py
+pytest -q tests/test_text2sql.py
 pytest -q tests/test_deepeval_integration.py
 python -m scripts.evaluate_retrieval --demo-fixture --modes vector,hybrid,hybrid_reranked
 python scripts/operational_drill.py

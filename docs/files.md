@@ -17,7 +17,7 @@ This is a RAG (Retrieval-Augmented Generation) application: it ingests documents
 | `pyproject.toml` (pyproject.toml)                           | Python project metadata, tooling configuration, lint/test settings.                                                     |
 | `requirements-celery.txt` | Optional Celery and Redis transport dependencies for the container build and audit. |
 | `requirements.txt` (requirements.txt)                       | Python dependencies.                                                                                                    |
-| `setup.py` (setup.py) | Package/install definition and console entry points.                                                                    |
+| `setup.py` (setup.py) | Package/install definition and optional Text-to-SQL extras for binary and system-linked PostgreSQL drivers.                                                                    |
 | `src/deploy/Dockerfile`                                     | Container image build instructions for the API/worker.                                                                  |
 | `src/deploy/compose.celery.yml` | Opt-in Celery transport and durable Redis broker. |
 | `src/deploy/docker-compose.yml`                             | Local multi-service deployment: API, worker, RabbitMQ, Redis, and Chroma.                                      |
@@ -37,6 +37,7 @@ This is a RAG (Retrieval-Augmented Generation) application: it ingests documents
 | ------------------ | -------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------- |
 | API layer          | `api.py` (src/api.py)                                            | FastAPI app and HTTP endpoints: health, upload, ingest, query, streaming, users, chats, job status, metrics.                    |
 | Core orchestration | `pipeline.py` (src/pipeline.py)                        | The central RAG flow: load → screen → chunk → index → retrieve → generate → cite; also controls access and document visibility. |
+| Text-to-SQL | `text2sql.py` | Generates and validates restricted PostgreSQL SELECTs and retrieves bounded results with a read-only transaction. Loaded only by the optional SQL route. |
 | Settings           | `config.py` (src/config.py)                                | Reads and validates `RAG_*` environment configuration.                                                                          |
 | Celery transport | `celery_app.py` (src/celery_app.py) | Publishes job IDs and consumes them using the shared ingestion job store. |
 | Background worker  | `worker.py` (src/worker.py)                                | RabbitMQ consumer that processes queued ingestion jobs.                                                                         |
