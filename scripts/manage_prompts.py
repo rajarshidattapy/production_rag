@@ -107,6 +107,8 @@ def main(argv: Sequence[str] | None = None) -> None:
 
     args = parser.parse_args(argv)
     actor = _actor(args.actor)
+    if not args.dsn:
+        parser.error("RAG_POSTGRES_DSN is required.")
     store = PromptStore(args.dsn)
 
     try:
