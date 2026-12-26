@@ -5,30 +5,42 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import yaml
+from dotenv import dotenv_values
+
 ROOT = Path(__file__).resolve().parents[1]
 OBSERVABILITY = ROOT / "deploy" / "observability"
 
 
 def test_observability_services_are_optional_and_version_pinned() -> None:
-    compose = (ROOT / "docker-compose.yml").read_text(encoding="utf-8")
+    services = yaml.safe_load((ROOT / "docker-compose.yml").read_text(encoding="utf-8"))["services"]
+    prometheus = services["prometheus"]
+    grafana = services["grafana"]
+    api = services["api"]
 
-    assert "image: prom/prometheus:v3.16.0" in compose
-    assert "image: grafana/grafana:13.3.0" in compose
-    assert compose.count('profiles: ["observability"]') == 2
-    assert "prom/prometheus:latest" not in compose
-    assert "grafana/grafana:latest" not in compose
-    api_section = compose[compose.index("  api:") : compose.index("  prometheus:")]
-    assert "container_name:" not in api_section
-    assert "RAG_API_PORT_RANGE:-8000-8009" in api_section
+    assert prometheus["image"] == "prom/prometheus:v3.16.0"
+    assert grafana["image"] == "grafana/grafana:13.3.0"
+    assert prometheus["profiles"] == ["observability"]
+    assert grafana["profiles"] == ["observability"]
+    assert "profiles" not in api
+    assert "container_name" not in api
+    assert dotenv_values(ROOT / ".env.example")["GRAFANA_ADMIN_PASSWORD"] == ""
+    assert api["ports"] == ["${RAG_API_PORT_RANGE:-8000-8009}:8000"]
 
 
-def test_prometheus_discovers_each_api_replica() -> None:
-    config = (OBSERVABILITY / "prometheus.yml").read_text(encoding="utf-8")
+def test_prometheus_discovers_each_api_replica_with_scrape_credentials() -> None:
+    config = yaml.safe_load((OBSERVABILITY / "prometheus.yml").read_text(encoding="utf-8"))
+    (scrape,) = config["scrape_configs"]
 
-    assert "dns_sd_configs:" in config
-    assert "names: [api]" in config
-    assert "port: 8000" in config
-    assert "job_name: rag-api" in config
+    assert scrape["job_name"] == "rag-api"
+    assert scrape["metrics_path"] == "/metrics"
+    assert scrape["dns_sd_configs"] == [
+        {"names": ["api"], "type": "A", "port": 8000, "refresh_interval": "15s"}
+    ]
+    assert scrape["authorization"] == {
+        "type": "Bearer",
+        "credentials_file": "/tmp/rag-api-token",
+    }
 
 
 def test_grafana_dashboard_aggregates_and_splits_replicas() -> None:
@@ -58,3 +70,16 @@ def test_grafana_provisions_prometheus_and_the_dashboard() -> None:
     assert "uid: prometheus" in datasource
     assert "url: http://prometheus:9090" in datasource
     assert "path: /var/lib/grafana/dashboards" in provider
+
+
+def test_grafana_dashboard_shows_failures_after_response_headers() -> None:
+    dashboard_path = OBSERVABILITY / "grafana" / "dashboards" / "rag-overview.json"
+    dashboard = json.loads(dashboard_path.read_text(encoding="utf-8"))
+
+    (panel,) = (
+        panel for panel in dashboard["panels"] if panel["title"] == "Stream failures after HTTP 200"
+    )
+    (target,) = panel["targets"]
+    assert "sum by (path, reason)" in target["expr"]
+    assert "rate(rag_http_stream_errors_total" in target["expr"]
+    assert target["legendFormat"] == "{{path}} - {{reason}}"

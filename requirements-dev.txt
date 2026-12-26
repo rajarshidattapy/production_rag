@@ -3,3 +3,6 @@
 
 # Reference BM25 implementation; tests assert src/retrieval/hybrid.py scores identically.
 rank-bm25>=0.2.2
+
+# Parse deployment configuration in the observability stack tests.
+PyYAML>=6.0.3

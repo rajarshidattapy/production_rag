@@ -131,6 +131,21 @@
       ],
       "title": "Resident memory by replica",
       "type": "timeseries"
+    },
+    {
+      "datasource": {"type": "prometheus", "uid": "prometheus"},
+      "fieldConfig": {
+        "defaults": {"color": {"mode": "palette-classic"}, "min": 0, "unit": "ops"},
+        "overrides": []
+      },
+      "gridPos": {"h": 8, "w": 24, "x": 0, "y": 21},
+      "id": 8,
+      "options": {"legend": {"calcs": [], "displayMode": "list", "placement": "bottom", "showLegend": true}, "tooltip": {"mode": "multi", "sort": "desc"}},
+      "targets": [
+        {"editorMode": "code", "expr": "sum by (path, reason) (rate(rag_http_stream_errors_total{job=\"rag-api\"}[$__rate_interval]))", "legendFormat": "{{path}} - {{reason}}", "range": true, "refId": "A"}
+      ],
+      "title": "Stream failures after HTTP 200",
+      "type": "timeseries"
     }
   ],
   "refresh": "15s",
@@ -142,5 +157,5 @@
   "timezone": "browser",
   "title": "RAG API - Multi-replica overview",
   "uid": "rag-api-overview",
-  "version": 1
+  "version": 2
 }

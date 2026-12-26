@@ -83,6 +83,16 @@ services:
   prometheus:
     image: prom/prometheus:v3.16.0
     profiles: ["observability"]
+    environment:
+      RAG_API_KEY: "${RAG_API_KEY:-}"
+    entrypoint:
+      - /bin/sh
+      - -ec
+      - |
+        (umask 077; printf '%s\n' "$$RAG_API_KEY" > /tmp/rag-api-token)
+        unset RAG_API_KEY
+        exec /bin/prometheus "$$@"
+      - prometheus
     command:
       - --config.file=/etc/prometheus/prometheus.yml
       - --storage.tsdb.path=/prometheus
@@ -104,8 +114,21 @@ services:
       - "127.0.0.1:${GRAFANA_PORT:-3000}:3000"
     environment:
       - GF_SECURITY_ADMIN_USER=${GRAFANA_ADMIN_USER:-admin}
-      - GF_SECURITY_ADMIN_PASSWORD=${GRAFANA_ADMIN_PASSWORD:-admin}
+      - GF_SECURITY_ADMIN_PASSWORD=${GRAFANA_ADMIN_PASSWORD:-}
       - GF_USERS_ALLOW_SIGN_UP=false
+    # Validate inside the service so Compose can start the base stack with no Grafana password.
+    entrypoint:
+      - /bin/sh
+      - -ec
+      - |
+        case "$$GF_SECURITY_ADMIN_PASSWORD" in
+          ""|admin)
+            echo "Set GRAFANA_ADMIN_PASSWORD to a unique password before starting Grafana." >&2
+            exit 1
+            ;;
+        esac
+        exec /run.sh "$$@"
+      - grafana
     volumes:
       - ./deploy/observability/grafana/provisioning:/etc/grafana/provisioning:ro
       - ./deploy/observability/grafana/dashboards:/var/lib/grafana/dashboards:ro

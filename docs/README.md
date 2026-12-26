@@ -642,17 +642,17 @@ The wrapper applies to the HTTP service and `scripts/evaluate.py`. `requirements
 
 ### Grafana for several replicas
 
-The built-in Observability dashboard intentionally reads the API process that serves it, which is enough for a single server. Once the API has several replicas, enable the optional Prometheus and Grafana profile to aggregate them:
+The built-in Observability dashboard reads the API process that serves it. To aggregate replicas on one Docker host, set a unique `GRAFANA_ADMIN_PASSWORD` in your shell or untracked `.env`, then start the optional profile:
 
 ```bash
 docker compose --profile observability up --build --scale api=3
 ```
 
-Compose publishes the replicas on the first available ports in `RAG_API_PORT_RANGE` (`8000-8009` by default). Open Grafana at `http://localhost:3000`, sign in with `GRAFANA_ADMIN_USER` / `GRAFANA_ADMIN_PASSWORD`, and select **RAG / RAG API - Multi-replica overview**. Change the default password before binding Grafana to a non-loopback address.
+Compose publishes the replicas on the first available ports in `RAG_API_PORT_RANGE` (`8000-8009` by default). Open Grafana at `http://localhost:3000`, sign in with `GRAFANA_ADMIN_USER` / `GRAFANA_ADMIN_PASSWORD`, and select **RAG / RAG API - Multi-replica overview**. For an existing Grafana volume, rotate the admin password in Grafana.
 
-Prometheus discovers every container behind the Compose `api` DNS name instead of treating the service as one target. The provisioned dashboard shows healthy replicas, aggregate and per-replica request rates, 5xx percentage, route P95 latency, self-healing outcomes, and resident memory. Both Prometheus and Grafana bind to loopback by default and keep their data in named volumes. The base `docker compose up --build` command still starts no monitoring services.
+Prometheus discovers every container behind the Compose `api` DNS name instead of treating the service as one target. The provisioned dashboard shows healthy replicas, aggregate and per-replica request rates, 5xx percentage, stream failures after HTTP 200 by route and reason, route P95 latency, self-healing outcomes, and resident memory. Both Prometheus and Grafana bind to loopback by default and keep their data in named volumes. The base `docker compose up --build` command still starts no monitoring services.
 
-The supplied scrape configuration assumes `RAG_API_KEY` is empty, as it is by default. When API bearer authentication is enabled, mount the same token into Prometheus and add an `authorization.credentials_file` entry to `deploy/observability/prometheus.yml`; do not commit the token.
+When `RAG_API_KEY` is set, the profile automatically uses it to authenticate scrapes. See the [monitoring guide](monitoring_observability.md), [deployment guide](deploy.md), [file map](files.md), [security guide](security.md), and [test guide](testing.md).
 
 ### OpenTelemetry Metrics
 
