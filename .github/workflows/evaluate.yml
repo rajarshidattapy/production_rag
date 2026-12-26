@@ -64,17 +64,13 @@ jobs:
         env:
           OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
 
-      - name: Create evaluation dataset (if missing)
-        run: python -m scripts.evaluate --create-sample-dataset
-        env:
-          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
-
       - name: Run evaluation with quality gate
         id: eval
         run: |
           python -m scripts.evaluate \
             --hybrid \
             --reranker \
+            --demo-dataset \
             --fail-on-threshold \
             --export-ci-summary
         env:

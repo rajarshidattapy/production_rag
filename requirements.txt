@@ -23,15 +23,17 @@ anthropic>=2.1.0                    # Anthropic LLM backend
 # Utilities
 tqdm>=4.70.1                         # Progress bars
 redis[hiredis]>=7.3,<9               # Optional shared cache and rate-limit state
+confluent-kafka>=2.16.1,<3           # Optional Kafka transport for background indexing
+pika>=1.3.2,<2                       # RabbitMQ client for background indexing jobs
 
 # API service
 fastapi>=0.161.1                     # HTTP API layer
 uvicorn[standard]>=0.54.0            # ASGI server
 langdetect>=1.0.9                    # Language detection for routing
 prometheus-client>=0.26.0            # /metrics scrape endpoint
+mcp>=2.3,<3                          # MCP server at /mcp and over stdio (src/mcp_server.py)
 
 # Observability (used only when MONITOR_ENABLED=true)
-langfuse>=2.60,<3                    # src/monitoring/tracing.py uses the v2 trace()/span() API
 opentelemetry-sdk>=1.30
 opentelemetry-exporter-otlp-proto-http>=1.30
 
@@ -42,3 +44,8 @@ httpx>=0.28.1
 ruff>=0.17.2
 mypy>=2.4.0
 
+# Reference BM25 implementation; tests assert src/retrieval/hybrid.py scores identically.
+rank-bm25>=0.2.2
+
+# Validate Compose and Prometheus YAML in the observability stack tests.
+PyYAML>=6.0.3

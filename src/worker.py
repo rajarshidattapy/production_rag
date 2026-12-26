@@ -1,0 +1,86 @@
+"""Broker-backed indexing worker.
+
+Run with ``python -m src.worker``. One process accepts one message at a time;
+scale the service deliberately only after measuring write contention in Chroma.
+"""
+
+from __future__ import annotations
+
+import logging
+import signal
+import sqlite3
+from threading import Event
+
+import pika
+
+from src.api import _run_ingest_job
+from src.config import settings
+from src.ingestion.kafka import build_kafka_queue
+from src.ingestion.queue import IngestQueueUnavailable, consume_jobs
+
+logger = logging.getLogger(__name__)
+
+
+def _consume_kafka(shutdown: Event) -> None:
+    from confluent_kafka import KafkaException
+
+    def run(job_id: str) -> str:
+        try:
+            return _run_ingest_job(job_id, shutdown)
+        except sqlite3.Error:
+            logger.exception("Kafka ingest state is unavailable for job %s", job_id)
+            shutdown.wait(5)
+            return "interrupted"
+
+    while not shutdown.is_set():
+        queue = build_kafka_queue(settings, run)
+        try:
+            queue.start()
+            shutdown.wait()
+        except (KafkaException, IngestQueueUnavailable, OSError) as exc:
+            logger.warning("Could not start Kafka ingest consumer: %s", exc)
+            shutdown.wait(5)
+        finally:
+            queue.close()
+
+
+def main() -> None:
+    if settings.ingest_queue == "rabbitmq" and not settings.rabbitmq_url:
+        raise SystemExit("RAG_RABBITMQ_URL must be set for the indexing worker.")
+
+    logging.basicConfig(
+        level=settings.log_level.upper(),
+        format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+    )
+    shutdown = Event()
+
+    def stop(_signum: int, _frame: object) -> None:
+        logger.info("Indexing worker shutdown requested")
+        shutdown.set()
+
+    signal.signal(signal.SIGINT, stop)
+    signal.signal(signal.SIGTERM, stop)
+
+    if settings.ingest_queue == "kafka":
+        _consume_kafka(shutdown)
+        return
+
+    assert settings.rabbitmq_url is not None
+    while not shutdown.is_set():
+        try:
+            logger.info("Waiting for jobs on RabbitMQ queue %s", settings.ingest_queue_name)
+            consume_jobs(
+                settings.rabbitmq_url,
+                settings.ingest_queue_name,
+                _run_ingest_job,
+                shutdown,
+            )
+        except (pika.exceptions.AMQPError, OSError) as exc:
+            if shutdown.is_set():
+                break
+            logger.warning("RabbitMQ connection lost: %s; retrying in 5 seconds", exc)
+            shutdown.wait(5)
+
+
+if __name__ == "__main__":
+    main()

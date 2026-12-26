@@ -10,24 +10,26 @@ Run locally with:
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import logging
 import os
 import re
 import secrets
+import sqlite3
 import threading
 import time
 import uuid
-from collections import OrderedDict
 from collections.abc import AsyncGenerator, AsyncIterator
-from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, Literal
 
+import anthropic
+import openai
 from fastapi import Cookie, Depends, FastAPI, Header, HTTPException, Query, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from prometheus_client import (
     CONTENT_TYPE_LATEST,
     CollectorRegistry,
@@ -38,12 +40,17 @@ from prometheus_client import (
 )
 from pydantic import BaseModel, Field
 from starlette.middleware.base import BaseHTTPMiddleware
+from starlette.routing import Route
 
+from src import audit
 from src.chat.store import AccountLockedError, ChatStore, User, UsernameTakenError
 from src.config import settings as _settings
 from src.generation.citations import CitationFormatter
 from src.healing.metrics import HEALING_REGISTRY
 from src.ingestion import screening
+from src.ingestion.jobs import IngestJobStore
+from src.ingestion.kafka import build_kafka_queue
+from src.ingestion.queue import IngestQueueUnavailable, publish_job
 from src.pipeline import SHARED_OWNER, IngestProgress, RAGPipeline, retrieval_owners
 from src.retrieval.vector_store import VectorStoreUnavailableError
 from src.shared_state import build_attempt_limiter, close_redis_clients, get_redis_client
@@ -54,7 +61,7 @@ logger = logging.getLogger(__name__)
 # ---------------------------------------------------------------------------
 # Optional API key authentication
 # ---------------------------------------------------------------------------
-_RAG_API_KEY = os.environ.get("RAG_API_KEY", "").strip()
+_RAG_API_KEY = (_settings.api_key or "").strip()
 
 
 def _check_api_key(authorization: str | None = Header(None)) -> None:
@@ -62,12 +69,14 @@ def _check_api_key(authorization: str | None = Header(None)) -> None:
     if not _RAG_API_KEY:
         return  # Auth disabled — no key configured
     if not authorization or not authorization.startswith("Bearer "):
+        audit.note(denied_by="missing_api_key")
         raise HTTPException(status_code=401, detail="Missing or malformed Authorization header.")
     token = authorization[len("Bearer ") :]
     # Constant-time comparison — a naive `!=` short-circuits on the first
     # mismatched byte, leaking a timing side-channel that lets a remote
     # attacker recover the key byte-by-byte across many requests.
     if not secrets.compare_digest(token, _RAG_API_KEY):
+        audit.note(denied_by="invalid_api_key")
         raise HTTPException(status_code=403, detail="Invalid API key.")
 
 
@@ -118,14 +127,62 @@ def _configure_logging() -> None:
 @asynccontextmanager
 async def _lifespan(_app: FastAPI) -> AsyncIterator[None]:
     _configure_logging()
+    # Register code-shipped prompt versions without replacing an explicitly active version.
+    from src.prompt_catalog import sync_builtin_prompts
+
+    await asyncio.to_thread(sync_builtin_prompts, actor="startup")
     # The server accepts no request until this returns.
     if _settings.warm_up_on_start:
         await asyncio.to_thread(_warm_up)
     try:
-        yield
+        async with _serve_mcp():
+            yield
     finally:
-        _interrupt_active_ingest_jobs()
         close_redis_clients()
+
+
+# Handles /mcp while the server runs with RAG_MCP_ENABLED on.
+_mcp_sessions: Any = None
+
+
+@asynccontextmanager
+async def _serve_mcp() -> AsyncIterator[None]:
+    global _mcp_sessions
+    if not _settings.mcp_enabled:
+        yield
+        return
+    from src.mcp_server import build_server, transport_security
+
+    if not _RAG_API_KEY:
+        logger.warning("MCP is on without RAG_API_KEY: anyone who can reach /mcp can search.")
+    server = build_server(get_pipeline)
+    # Stateless, so any replica can answer any request without sticky sessions.
+    server.streamable_http_app(
+        stateless_http=True, json_response=True, transport_security=transport_security()
+    )
+    async with server.session_manager.run():
+        _mcp_sessions = server.session_manager
+        try:
+            yield
+        finally:
+            _mcp_sessions = None
+
+
+class _MCPEndpoint:
+    """``/mcp``, behind the API key. A plain ASGI app, so route dependencies don't apply."""
+
+    async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
+        sessions = _mcp_sessions
+        if sessions is None:
+            await JSONResponse({"detail": "Not Found"}, status_code=404)(scope, receive, send)
+            return
+        try:
+            _check_api_key(Request(scope).headers.get("authorization"))
+        except HTTPException as exc:
+            response = JSONResponse({"detail": exc.detail}, status_code=exc.status_code)
+            await response(scope, receive, send)
+            return
+        await sessions.handle_request(scope, receive, send)
 
 
 app = FastAPI(
@@ -141,12 +198,17 @@ app = FastAPI(
 # an Authorization header.
 _auth = Depends(_check_api_key)
 _UI_PATH = Path(__file__).resolve().parents[1] / "index.html"
+_DOCS_UI_PATH = Path(__file__).resolve().parents[1] / "docs.html"
+_DOCS_PATH = Path(__file__).resolve().parents[1] / "docs"
+app.router.routes.append(
+    Route("/mcp", _MCPEndpoint(), methods=["GET", "POST", "DELETE"], include_in_schema=False)
+)
 
 
 class _RequestIDMiddleware(BaseHTTPMiddleware):
     """Propagate or generate a unique X-Request-ID for every request.
 
-    Enables distributed trace correlation across Langfuse, OTel, and logs.
+    Enables distributed trace correlation across OTel traces and logs.
     The client may supply its own ID; we forward it unchanged, or generate
     a UUID4 if absent.
     """
@@ -162,7 +224,7 @@ app.add_middleware(_RequestIDMiddleware)
 
 # ---------------------------------------------------------------------------
 # Prometheus metrics — pull-based scrape endpoint, independent of the
-# push-based OTel/Langfuse pipeline in src/monitoring/. A dedicated
+# push-based OTel pipeline in src/monitoring/. A dedicated
 # registry (rather than the global default) keeps this isolated and
 # import-order-safe under repeated test-suite app construction.
 # ---------------------------------------------------------------------------
@@ -239,6 +301,8 @@ app.add_middleware(
     allow_methods=["GET", "POST"],
     allow_headers=["Accept", "Accept-Language", "Content-Type"],
 )
+# Added last, so it wraps the others and sees the X-Request-ID they set.
+app.add_middleware(audit.AuditMiddleware)
 
 
 @app.exception_handler(VectorStoreUnavailableError)
@@ -251,71 +315,44 @@ async def vector_store_unavailable_handler(request: Request, exc: VectorStoreUna
     )
 
 
-# --- OpenAI Exception Handlers ---
-try:
-    import openai
+# --- OpenAI and Anthropic exception handlers ---
+# Both SDKs give their rate-limit, connection, and generic status errors the same names and
+# shape, so one set of handlers covers both providers.
 
-    @app.exception_handler(openai.RateLimitError)
-    async def openai_rate_limit_handler(request: Request, exc: openai.RateLimitError):
-        return Response(
-            status_code=429,
-            content='{"detail": "Rate limit exceeded on upstream LLM provider API."}',
-            media_type="application/json",
-        )
 
-    @app.exception_handler(openai.APIConnectionError)
-    async def openai_connection_handler(request: Request, exc: openai.APIConnectionError):
-        return Response(
-            status_code=503,
-            content='{"detail": "Failed to connect to upstream LLM provider API."}',
-            media_type="application/json",
-        )
+async def _upstream_rate_limit_handler(request: Request, exc: Exception) -> Response:
+    return Response(
+        status_code=429,
+        content='{"detail": "Rate limit exceeded on upstream LLM provider API."}',
+        media_type="application/json",
+    )
 
-    @app.exception_handler(openai.APIStatusError)
-    async def openai_status_handler(request: Request, exc: openai.APIStatusError):
-        status = 502
-        if exc.status_code == 429:
-            status = 429
-        return Response(
-            status_code=status,
-            content=f'{{"detail": "Upstream LLM provider returned error status: {exc.status_code}."}}',
-            media_type="application/json",
-        )
-except ImportError:
-    pass
 
-# --- Anthropic Exception Handlers ---
-try:
-    import anthropic
+async def _upstream_connection_handler(request: Request, exc: Exception) -> Response:
+    return Response(
+        status_code=503,
+        content='{"detail": "Failed to connect to upstream LLM provider API."}',
+        media_type="application/json",
+    )
 
-    @app.exception_handler(anthropic.RateLimitError)
-    async def anthropic_rate_limit_handler(request: Request, exc: anthropic.RateLimitError):
-        return Response(
-            status_code=429,
-            content='{"detail": "Rate limit exceeded on upstream LLM provider API."}',
-            media_type="application/json",
-        )
 
-    @app.exception_handler(anthropic.APIConnectionError)
-    async def anthropic_connection_handler(request: Request, exc: anthropic.APIConnectionError):
-        return Response(
-            status_code=503,
-            content='{"detail": "Failed to connect to upstream LLM provider API."}',
-            media_type="application/json",
-        )
+async def _upstream_status_handler(request: Request, exc: Exception) -> Response:
+    # Only ever called for openai.APIStatusError / anthropic.APIStatusError (see registration
+    # below), both of which set status_code; typed as the base Exception so this matches
+    # add_exception_handler's one non-generic signature for every exception class it's given.
+    code = getattr(exc, "status_code", None)
+    status = 429 if code == 429 else 502
+    return Response(
+        status_code=status,
+        content=f'{{"detail": "Upstream LLM provider returned error status: {code}."}}',
+        media_type="application/json",
+    )
 
-    @app.exception_handler(anthropic.APIStatusError)
-    async def anthropic_status_handler(request: Request, exc: anthropic.APIStatusError):
-        status = 502
-        if exc.status_code == 429:
-            status = 429
-        return Response(
-            status_code=status,
-            content=f'{{"detail": "Upstream LLM provider returned error status: {exc.status_code}."}}',
-            media_type="application/json",
-        )
-except ImportError:
-    pass
+
+for _provider_sdk in (openai, anthropic):
+    app.add_exception_handler(_provider_sdk.RateLimitError, _upstream_rate_limit_handler)
+    app.add_exception_handler(_provider_sdk.APIConnectionError, _upstream_connection_handler)
+    app.add_exception_handler(_provider_sdk.APIStatusError, _upstream_status_handler)
 
 # Module-level singleton, constructed lazily on first use so that /healthz
 # does not force-load the embedding model or Chroma client.
@@ -323,7 +360,7 @@ _pipeline: Any = None
 
 
 def _build_pipeline() -> Any:
-    """Build the pipeline, instrumented with OTel and Langfuse when MONITOR_ENABLED=true."""
+    """Build the pipeline, instrumented with OpenTelemetry when MONITOR_ENABLED=true."""
     pipeline = RAGPipeline()
 
     from src.monitoring.config import settings as monitoring_settings
@@ -442,6 +479,17 @@ class QueryRequest(BaseModel):
     )
 
 
+class SQLQueryRequest(BaseModel):
+    question: str = Field(min_length=1, max_length=2000)
+
+
+class SQLQueryResponse(BaseModel):
+    sql: str
+    columns: list[str]
+    rows: list[list[Any]]
+    truncated: bool
+
+
 class CitationResponse(BaseModel):
     chunk_id: str
     source: str
@@ -497,6 +545,23 @@ def ui() -> FileResponse:
     return FileResponse(_UI_PATH)
 
 
+@app.get("/docs.html", include_in_schema=False)
+def docs_ui() -> FileResponse:
+    """Serve the local documentation browser."""
+    return FileResponse(_DOCS_UI_PATH)
+
+
+@app.get("/documentation/{name}", include_in_schema=False)
+def documentation(name: str) -> FileResponse:
+    """Serve one repository Markdown document without exposing arbitrary files."""
+    if not name.endswith(".md") or Path(name).name != name:
+        raise HTTPException(status_code=404, detail="Documentation not found")
+    path = _DOCS_PATH / name
+    if not path.is_file():
+        raise HTTPException(status_code=404, detail="Documentation not found")
+    return FileResponse(path, media_type="text/markdown")
+
+
 _models_warm = threading.Event()
 
 
@@ -550,6 +615,10 @@ def _warm_up() -> None:
             start = time.perf_counter()
             get_redis_client(_settings.redis_url, _settings.redis_socket_timeout_seconds).ping()
             timings["redis"] = time.perf_counter() - start
+        if _settings.ingest_queue == "kafka":
+            start = time.perf_counter()
+            _kafka_producer.ping()
+            timings["kafka"] = time.perf_counter() - start
     except Exception:
         logger.exception("A model or configured shared-state dependency failed to initialize")
         raise
@@ -569,6 +638,8 @@ def readyz() -> HealthResponse:
             _warm_up_models()
         if _settings.redis_url:
             get_redis_client(_settings.redis_url, _settings.redis_socket_timeout_seconds).ping()
+        if _settings.ingest_queue == "kafka":
+            _kafka_producer.ping()
         pipeline = get_pipeline()
         for lang in ["en", "de", "es"]:
             # Objects built by an earlier call are cached, so ask the database directly.
@@ -666,6 +737,14 @@ def _resolve_ingest_source(source: str) -> Path:
     return source_path
 
 
+def _audit_source(source_path: Path) -> str:
+    """An ingest source as the audit log records it: relative to the data directory."""
+    try:
+        return str(source_path.relative_to(Path(_settings.data_dir).resolve()))
+    except ValueError:
+        return source_path.name
+
+
 @app.post("/upload", response_model=UploadResponse, dependencies=[_auth])
 async def upload_pdf(
     request: Request,
@@ -706,6 +785,8 @@ async def upload_pdf(
     upload_dir.mkdir(parents=True, exist_ok=True)
     destination = upload_dir / f"{uuid.uuid4().hex}_{safe_name}"
     await asyncio.to_thread(destination.write_bytes, content)
+    digest = await asyncio.to_thread(hashlib.sha256, content)
+    audit.note(filename=safe_name, size_bytes=len(content), sha256=digest.hexdigest(), batch=batch)
     return UploadResponse(
         filename=safe_name,
         source=str(destination),
@@ -727,6 +808,7 @@ async def ingest(request: IngestRequest, rag_session: str | None = Cookie(None))
     pipeline = get_pipeline()
     user = await asyncio.to_thread(_user_for_session, rag_session)
 
+    audit.note(source=_audit_source(source_path), reset=request.reset)
     if request.reset:
         await asyncio.to_thread(pipeline.reset)
 
@@ -737,6 +819,7 @@ async def ingest(request: IngestRequest, rag_session: str | None = Cookie(None))
     except (ValueError, OSError) as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
+    audit.note(chunks_ingested=chunks_ingested)
     stats = await asyncio.to_thread(pipeline.stats)
     total_chunks = stats["chunks_in_store"]
     return IngestResponse(chunks_ingested=chunks_ingested, total_chunks=total_chunks)
@@ -747,19 +830,8 @@ async def ingest(request: IngestRequest, rag_session: str | None = Cookie(None))
 # client/proxy timeout on the synchronous /ingest endpoint above.
 # ---------------------------------------------------------------------------
 _INGEST_JOBS_MAX = 500
-_ingest_jobs: OrderedDict[str, dict[str, Any]] = OrderedDict()
-# One at a time, in order: indexing is CPU-bound, so parallel jobs would only slow each other,
-# and a job with reset=True must not run underneath another job.
-_ingest_worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="rag-ingest")
-# Stop signal for each job this process hasn't finished yet.
-_active_ingest_jobs: dict[str, threading.Event] = {}
-_ingest_jobs_shut_down: set[str] = set()
-# Identifies this process, so a job left unfinished by a previous one can be recognised.
-_INSTANCE_ID = uuid.uuid4().hex
-_ingest_jobs_file_lock = threading.Lock()
-_ingest_jobs_lock = threading.RLock()
-# Rewriting the status file on every batch would add up on a long job.
-_INGEST_PROGRESS_SAVE_SECONDS = 2.0
+_ingest_job_store: IngestJobStore | None = None
+_ingest_job_store_lock = threading.Lock()
 _RESUMABLE_JOB_STATUSES = {"cancelled", "interrupted", "failed"}
 _UNFINISHED_JOB_STATUSES = {"pending", "running"}
 # Past this many documents a chat records a count, not every filename.
@@ -767,66 +839,30 @@ _MAX_CHAT_FILE_NAMES = 20
 _UPLOAD_PREFIX_RE = re.compile(r"^[0-9a-f]{32}_")
 
 
-def _ingest_jobs_path() -> Path:
-    return Path(_settings.data_dir) / "ingest_jobs.json"
+def get_ingest_job_store() -> IngestJobStore:
+    """Return the durable store shared by API and indexing worker processes."""
+    global _ingest_job_store
+    path = Path(_settings.chat_db_file)
+    with _ingest_job_store_lock:
+        if _ingest_job_store is None or _ingest_job_store.path != path:
+            _ingest_job_store = IngestJobStore(path, max_jobs=_INGEST_JOBS_MAX)
+        _ingest_job_store.max_jobs = _INGEST_JOBS_MAX
+        return _ingest_job_store
 
 
-def _read_persisted_ingest_jobs() -> dict[str, dict[str, Any]]:
-    try:
-        with open(_ingest_jobs_path(), encoding="utf-8") as f:
-            jobs = json.load(f)
-    except (OSError, ValueError):
-        return {}
-    return jobs if isinstance(jobs, dict) else {}
-
-
-def _persist_ingest_job(job_id: str, record: dict[str, Any]) -> None:
-    """Save job status so it survives a restart. Best effort: never fails the job itself."""
-    path = _ingest_jobs_path()
-    tmp = path.with_name(f"{path.name}.{_INSTANCE_ID}.tmp")
-    try:
-        with _ingest_jobs_file_lock:
-            jobs = _read_persisted_ingest_jobs()
-            jobs.pop(job_id, None)
-            jobs[job_id] = record
-            for old_id in list(jobs)[: max(0, len(jobs) - _INGEST_JOBS_MAX)]:
-                del jobs[old_id]
-            path.parent.mkdir(parents=True, exist_ok=True)
-            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-            with os.fdopen(fd, "w", encoding="utf-8") as f:
-                json.dump(jobs, f)
-            os.replace(tmp, path)
-    except OSError as exc:
-        logger.warning("Could not save ingest job status: %s", exc)
-
-
-def _record_ingest_job(job_id: str, *, persist: bool = True, **fields: Any) -> None:
-    with _ingest_jobs_lock:
-        _ingest_jobs[job_id] = {**_ingest_jobs.get(job_id, {}), **fields, "owner": _INSTANCE_ID}
-        _ingest_jobs.move_to_end(job_id)
-        while len(_ingest_jobs) > _INGEST_JOBS_MAX:
-            _ingest_jobs.popitem(last=False)
-        record = dict(_ingest_jobs[job_id])
-    if persist:
-        _persist_ingest_job(job_id, record)
+def _record_ingest_job(job_id: str, **fields: Any) -> dict[str, Any]:
+    return get_ingest_job_store().put(job_id, **fields)
 
 
 def _find_ingest_job(job_id: str) -> dict[str, Any] | None:
-    with _ingest_jobs_lock:
-        job = _ingest_jobs.get(job_id)
-    return job or _read_persisted_ingest_jobs().get(job_id)
+    return get_ingest_job_store().get(job_id)
 
 
 def _ingest_job_view(job_id: str, job: dict[str, Any]) -> IngestJobStatusResponse:
-    """A job as clients see it: internal fields dropped, and orphaned work called what it is."""
-    if job.get("status") in _UNFINISHED_JOB_STATUSES and job.get("owner") != _INSTANCE_ID:
-        job = {
-            **job,
-            "status": "interrupted",
-            "error": "The server restarted before this job finished.",
-        }
+    """A job as clients see it, with internal routing fields removed."""
     return IngestJobStatusResponse(
-        job_id=job_id, **{k: v for k, v in job.items() if k not in ("owner", "user_id", "source")}
+        job_id=job_id,
+        **{key: value for key, value in job.items() if key not in ("user_id", "source", "reset")},
     )
 
 
@@ -863,8 +899,7 @@ def _ingest_chat_note(
 
 def _note_ingest_result_in_chat(job_id: str, status: str, progress: IngestProgress) -> None:
     """Tell the chat how the job ended, so the result is there even if the tab was closed."""
-    with _ingest_jobs_lock:
-        job = dict(_ingest_jobs.get(job_id, {}))
+    job = _find_ingest_job(job_id) or {}
     if not job.get("chat_id") or status == "interrupted":
         return  # an interrupted job is expected to be run again
     try:
@@ -876,44 +911,79 @@ def _note_ingest_result_in_chat(job_id: str, status: str, progress: IngestProgre
             note=note,
             replacing=job.get("replaces_chat_files"),
         )
-        _record_ingest_job(job_id, persist=False, chat_files=files)
+        _record_ingest_job(job_id, chat_files=files)
     except Exception:
         logger.exception("Could not note ingest job %s in its chat", job_id)
 
 
-def _run_ingest_job(job_id: str, source_path: Path, reset: bool, owner: str | None) -> None:
-    stop = _active_ingest_jobs[job_id]
+def _run_ingest_job(job_id: str, shutdown: threading.Event | None = None) -> str:
+    """Execute one broker-delivered job. Called only by the indexing worker."""
+    shutdown = shutdown or threading.Event()
+    # Kafka shutdown keeps the offset uncommitted. Leave a waiting job untouched.
+    kafka = _settings.ingest_queue == "kafka"
+    if kafka and shutdown.is_set():
+        return "interrupted"
+    job = _find_ingest_job(job_id)
+    if job is None:
+        logger.warning("Discarding ingest message %s: no job record exists", job_id)
+        return "discarded"
+    if job.get("status") not in _UNFINISHED_JOB_STATUSES | {"interrupted"}:
+        # Brokers can redeliver after an acknowledgement is lost. Terminal records make
+        # completion idempotent, including chat notes and reset jobs.
+        return str(job["status"])
+
+    if kafka:
+        claimed = get_ingest_job_store().update_if_status(
+            job_id, _UNFINISHED_JOB_STATUSES, status="running", error=None
+        )
+        if claimed is None:
+            return "discarded"
+        job = claimed
+
     latest = IngestProgress()
-    last_saved = 0.0
 
     def on_progress(progress: IngestProgress) -> None:
-        nonlocal latest, last_saved
+        nonlocal latest
         latest = progress
-        now = time.monotonic()
-        save = now - last_saved >= _INGEST_PROGRESS_SAVE_SECONDS
-        if save:
-            last_saved = now
-        _record_ingest_job(job_id, persist=save, **_progress_fields(progress))
+        _record_ingest_job(job_id, **_progress_fields(progress))
+
+    def should_stop() -> bool:
+        current = _find_ingest_job(job_id)
+        return shutdown.is_set() or bool(current and current.get("cancel_requested"))
 
     def stopped_status() -> str:
-        return "interrupted" if job_id in _ingest_jobs_shut_down else "cancelled"
+        return "interrupted" if shutdown.is_set() else "cancelled"
 
     try:
-        if stop.is_set():  # cancelled while waiting its turn
+        if should_stop():  # cancelled while queued, or the worker is shutting down
             status = stopped_status()
             _note_ingest_result_in_chat(job_id, status, latest)
-            _record_ingest_job(job_id, status=status)
-            return
+            if status != "interrupted" or not kafka:
+                _record_ingest_job(job_id, status=status)
+            return status
 
-        _record_ingest_job(job_id, status="running")
+        if not kafka:
+            _record_ingest_job(job_id, status="running", error=None)
+        source_path = _resolve_ingest_source(job["source"])
+        reset = job.get("reset", False)
+        if not isinstance(reset, bool):
+            raise ValueError("Invalid reset flag in the ingest job record.")
+        _refuse_reset_unless_allowed(reset)
         pipeline = get_pipeline()
         if reset:
+            _refuse_reset_unless_allowed(reset)
             pipeline.reset()
         chunks_ingested = pipeline.ingest(
-            source_path, on_progress=on_progress, should_stop=stop.is_set, owner=owner
+            source_path,
+            on_progress=on_progress,
+            should_stop=should_stop,
+            owner=job.get("user_id"),
         )
         total_chunks = pipeline.stats()["chunks_in_store"]
         status = stopped_status() if latest.stopped else "completed"
+        if kafka and status == "interrupted":
+            # The running record remains resumable on Kafka redelivery.
+            return status
         # The note goes first: whoever sees the job end expects to find it in the chat.
         _note_ingest_result_in_chat(job_id, status, latest)
         _record_ingest_job(
@@ -922,34 +992,62 @@ def _run_ingest_job(job_id: str, source_path: Path, reset: bool, owner: str | No
             total_chunks=total_chunks,
             **{**_progress_fields(latest), "chunks_ingested": chunks_ingested},
         )
+        return status
+    except sqlite3.Error:
+        raise
     except Exception as exc:
         logger.warning("Ingest job %s failed: %s", job_id, exc)
         _note_ingest_result_in_chat(job_id, "failed", latest)
-        _record_ingest_job(job_id, status="failed", error=str(exc), **_progress_fields(latest))
-    finally:
-        _active_ingest_jobs.pop(job_id, None)
-        _ingest_jobs_shut_down.discard(job_id)
+        error = str(exc.detail) if isinstance(exc, HTTPException) else str(exc)
+        _record_ingest_job(job_id, status="failed", error=error, **_progress_fields(latest))
+        return "failed"
+
+
+_kafka_producer = build_kafka_queue(_settings)
+
+
+def _publish_ingest_job(job_id: str) -> None:
+    if _settings.ingest_queue == "kafka":
+        _kafka_producer.submit(job_id)
+        return
+    if not _settings.rabbitmq_url:
+        raise IngestQueueUnavailable("RAG_RABBITMQ_URL is not configured.")
+    publish_job(_settings.rabbitmq_url, _settings.ingest_queue_name, job_id)
 
 
 def _enqueue_ingest_job(source_path: Path, reset: bool = False, **fields: Any) -> str:
     job_id = str(uuid.uuid4())
-    _active_ingest_jobs[job_id] = threading.Event()
     _record_ingest_job(
-        job_id, status="pending", source=str(source_path), created_at=time.time(), **fields
+        job_id,
+        status="pending",
+        source=str(source_path),
+        reset=reset,
+        created_at=time.time(),
+        **fields,
     )
-    _ingest_worker.submit(_run_ingest_job, job_id, source_path, reset, fields.get("user_id"))
+    try:
+        _publish_ingest_job(job_id)
+    except IngestQueueUnavailable as exc:
+        if _settings.ingest_queue == "kafka":
+            try:
+                failed = get_ingest_job_store().update_if_status(
+                    job_id, {"pending"}, status="failed", error=str(exc)
+                )
+            except sqlite3.Error:
+                logger.exception("Could not reconcile Kafka delivery for ingest job %s", job_id)
+                return job_id
+            if failed is None:
+                return job_id  # The worker may have claimed or finished the job.
+        else:
+            _record_ingest_job(job_id, status="failed", error=str(exc))
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
     return job_id
 
 
-def _interrupt_active_ingest_jobs() -> None:
-    """Called at shutdown: stop promptly, so exit doesn't wait for a long job to finish."""
-    for job_id, stop in list(_active_ingest_jobs.items()):
-        _ingest_jobs_shut_down.add(job_id)
-        stop.set()
-
-
 def _user_for_session(rag_session: str | None) -> User | None:
-    return get_chat_store().user_for_session(rag_session) if rag_session else None
+    user = get_chat_store().user_for_session(rag_session) if rag_session else None
+    audit.note_user(user)
+    return user
 
 
 def _job_for_requester(job_id: str, rag_session: str | None) -> dict[str, Any]:
@@ -972,8 +1070,9 @@ async def ingest_async(
 
     Poll ``GET /ingest/jobs/{job_id}`` for status. Path validation happens
     synchronously before the job is created, so a bad path still fails fast
-    with a 400 rather than surfacing as an async job failure. Jobs run one at a
-    time in the order they arrive. Text is searchable as each batch is stored.
+    with a 400 rather than surfacing as an async job failure. The configured broker delivers
+    jobs to the separate indexing worker, one at a time. Text is searchable as
+    each batch is stored.
     """
     _refuse_reset_unless_allowed(request.reset)
     source_path = _resolve_ingest_source(request.source)
@@ -994,6 +1093,7 @@ async def ingest_async(
         user_id=user.id if user else None,
         chat_id=request.chat_id,
     )
+    audit.note(source=_audit_source(source_path), reset=request.reset, job_id=job_id)
     return IngestJobResponse(job_id=job_id, status="pending")
 
 
@@ -1012,13 +1112,13 @@ def cancel_ingest_job(
     job_id: str, rag_session: str | None = Cookie(None)
 ) -> IngestJobStatusResponse:
     """Stop a job after its current batch. Text already indexed stays searchable."""
-    job = _job_for_requester(job_id, rag_session)
-    stop = _active_ingest_jobs.get(job_id)
-    if stop is None or job.get("status") not in _UNFINISHED_JOB_STATUSES:
-        raise HTTPException(status_code=409, detail="This job is not running on this server.")
-    stop.set()
-    _record_ingest_job(job_id, cancel_requested=True)
-    return _ingest_job_view(job_id, {**job, "cancel_requested": True})
+    _job_for_requester(job_id, rag_session)
+    updated = get_ingest_job_store().update_if_status(
+        job_id, _UNFINISHED_JOB_STATUSES, cancel_requested=True
+    )
+    if updated is None:
+        raise HTTPException(status_code=409, detail="This job is no longer running.")
+    return _ingest_job_view(job_id, updated)
 
 
 @app.post(
@@ -1041,6 +1141,7 @@ def retry_ingest_job(job_id: str, rag_session: str | None = Cookie(None)) -> Ing
         # interrupted attempt recorded nothing, so what it was going to replace passes along.
         replaces_chat_files=job.get("chat_files") or job.get("replaces_chat_files"),
     )
+    audit.note(new_job_id=new_id)
     return IngestJobResponse(job_id=new_id, status="pending")
 
 
@@ -1061,6 +1162,7 @@ async def query(
     """
     from src.utils.usage import UsageTracker, request_usage
 
+    audit.note(question_chars=len(request.question), self_heal=_healing_requested(request))
     tracker = UsageTracker()
     token = request_usage.set(tracker)
     owners_token = retrieval_owners.set(await asyncio.to_thread(_visible_owners, rag_session))
@@ -1124,6 +1226,49 @@ async def query(
         request_usage.reset(token)
 
 
+def _redact_sql_value(value: Any) -> Any:
+    """Redact strings in scalar and structured PostgreSQL results."""
+    if isinstance(value, str):
+        return _outgoing(value)
+    if isinstance(value, (list, tuple)):
+        return [_redact_sql_value(item) for item in value]
+    if isinstance(value, dict):
+        return {_redact_sql_value(key): _redact_sql_value(item) for key, item in value.items()}
+    return value
+
+
+@app.post("/query/sql", response_model=SQLQueryResponse, dependencies=[_auth])
+async def query_sql(request: SQLQueryRequest) -> SQLQueryResponse:
+    """Query the explicitly configured shared read-only database."""
+    if not _RAG_API_KEY:
+        raise HTTPException(status_code=503, detail="Database queries require an API key.")
+    try:
+        from src.text2sql import SQLQueryError, query_database
+    except ImportError as exc:
+        raise HTTPException(
+            status_code=503, detail="Text-to-SQL dependencies are unavailable."
+        ) from exc
+
+    audit.note(question_chars=len(request.question))
+    try:
+        result = await asyncio.wait_for(query_database(request.question), _query_timeout())
+    except SQLQueryError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except TimeoutError as exc:
+        raise HTTPException(status_code=504, detail="The query timed out.") from exc
+    except RuntimeError as exc:
+        raise HTTPException(status_code=503, detail="Database query unavailable.") from exc
+    except Exception as exc:
+        logger.warning("Database query failed (%s)", type(exc).__name__)
+        raise HTTPException(status_code=502, detail="Database query failed.") from exc
+    audit.note(
+        sql_sha256=hashlib.sha256(result["sql"].encode()).hexdigest(), rows=len(result["rows"])
+    )
+    if _settings.redact_answers:
+        result = _redact_sql_value(result)
+    return SQLQueryResponse(**result)
+
+
 @app.get("/chunks/{chunk_id}", response_model=ChunkResponse, dependencies=[_auth])
 def get_chunk(chunk_id: str, rag_session: str | None = Cookie(None)) -> ChunkResponse:
     """Return the full text of a passage, for expanding a citation's short ``text_snippet``."""
@@ -1163,6 +1308,7 @@ def _current_user(rag_session: str | None = Cookie(None)) -> User:
     user = get_chat_store().user_for_session(rag_session) if rag_session else None
     if user is None:
         raise HTTPException(status_code=401, detail="Please sign in.")
+    audit.note_user(user)
     return user
 
 
@@ -1277,10 +1423,12 @@ def register(body: RegisterRequest, request: Request, response: Response) -> Acc
     address = _client_address(request)
     _refuse_if_too_many_attempts(address)
     _auth_limiter.record(address)
+    audit.note(username=body.username)
     try:
         user = get_chat_store().create_user(body.username, body.password)
     except UsernameTakenError:
         raise HTTPException(status_code=409, detail="That username is taken.") from None
+    audit.note_user(user)
     _start_session(user, request, response)
     return AccountResponse(username=user.username)
 
@@ -1289,6 +1437,8 @@ def register(body: RegisterRequest, request: Request, response: Response) -> Acc
 def login(body: LoginRequest, request: Request, response: Response) -> AccountResponse:
     """Sign in. Repeated failures block the account and the address for a few minutes."""
     address = _client_address(request)
+    # The name tried, so repeated failures against one account show up. Never the password.
+    audit.note(username=body.username)
     _refuse_if_too_many_attempts(address)
     try:
         user = get_chat_store().authenticate(body.username, body.password)
@@ -1300,6 +1450,7 @@ def login(body: LoginRequest, request: Request, response: Response) -> AccountRe
     if user is None:
         _auth_limiter.record(address)
         raise HTTPException(status_code=401, detail="Wrong username or password.")
+    audit.note_user(user)
     _start_session(user, request, response)
     return AccountResponse(username=user.username)
 
@@ -1308,6 +1459,7 @@ def login(body: LoginRequest, request: Request, response: Response) -> AccountRe
 def logout(response: Response, rag_session: str | None = Cookie(None)) -> None:
     """End this session on the server, not just in this browser."""
     if rag_session:
+        _user_for_session(rag_session)  # who is signing out, for the audit log
         get_chat_store().delete_session(rag_session)
     response.delete_cookie(_SESSION_COOKIE)
 
@@ -1319,12 +1471,9 @@ def me(user: User = _signed_in) -> AccountResponse:
 
 @app.get("/ingest/jobs", response_model=list[IngestJobStatusResponse], dependencies=[_auth])
 def list_ingest_jobs(user: User = _signed_in) -> list[IngestJobStatusResponse]:
-    """List your most recent ingest jobs, newest first, including any cut off by a restart."""
-    with _ingest_jobs_lock:
-        jobs = {**_read_persisted_ingest_jobs(), **_ingest_jobs}
-    mine = [(i, j) for i, j in jobs.items() if j.get("user_id") == user.id]
-    mine.sort(key=lambda item: item[1].get("created_at") or 0, reverse=True)
-    return [_ingest_job_view(i, j) for i, j in mine[:50]]
+    """List your most recent ingest jobs, newest first."""
+    jobs = get_ingest_job_store().list_for_user(user.id, limit=50)
+    return [_ingest_job_view(job_id, job) for job_id, job in jobs]
 
 
 @app.get("/chats", response_model=list[ChatSummary], dependencies=[_auth])
@@ -1342,6 +1491,7 @@ def create_chat(body: ChatCreateRequest, user: User = _signed_in) -> dict[str, A
 @app.post("/chats/import", response_model=ChatImportResponse, dependencies=[_auth])
 def import_chat(body: ChatImportRequest, user: User = _signed_in) -> ChatImportResponse:
     """Copy in a chat saved elsewhere. Sending the same ``import_id`` again changes nothing."""
+    audit.note(import_id=body.import_id, messages=len(body.messages))
     imported = get_chat_store().import_chat(
         user.id,
         body.import_id,
@@ -1381,6 +1531,7 @@ def delete_chat(chat_id: str, user: User = _signed_in) -> None:
 )
 def add_chat_files(chat_id: str, body: ChatFilesRequest, user: User = _signed_in) -> dict[str, Any]:
     """Record documents that were ingested for this chat."""
+    audit.note(files=len(body.filenames))
     chat = get_chat_store().add_files(user.id, chat_id, body.filenames)
     if chat is None:
         raise HTTPException(status_code=404, detail="No chat found with that ID.")
@@ -1492,9 +1643,20 @@ async def query_stream(
              -H 'Content-Type: application/json' \\
              -d '{"question": "What is RAG?", "use_hybrid": true}'
     """
+    audit.note(question_chars=len(request.question), self_heal=_healing_requested(request))
     pipeline = get_pipeline()
     timeout = _query_timeout()
     owners = await asyncio.to_thread(_visible_owners, rag_session)
+
+    async def _yield_chunked_tokens(answer: str) -> AsyncGenerator[str, None]:
+        """Stream an already-complete answer as SSE token events, word by word.
+
+        Used when the full answer has to be computed before anything can be sent (self-healing
+        verifies before it answers; redaction needs the whole text, since a pattern can span
+        two streamed tokens), so clients still render it the same way as live LLM tokens.
+        """
+        for piece in _SSE_CHUNK_RE.findall(_outgoing(answer)):
+            yield f"data: {json.dumps({'token': piece})}\n\n"
 
     async def _event_stream() -> AsyncGenerator[str, None]:
         deadline = None if timeout is None else time.monotonic() + timeout
@@ -1522,8 +1684,8 @@ async def query_stream(
                     ),
                     timeout,
                 )
-                for piece in _SSE_CHUNK_RE.findall(_outgoing(result.answer)):
-                    yield f"data: {json.dumps({'token': piece})}\n\n"
+                async for sse_line in _yield_chunked_tokens(result.answer):
+                    yield sse_line
                 yield f"data: {json.dumps({'healing': _healing_payload(result.info)})}\n\n"
                 citation_dicts = _citation_dicts(result.citations)
                 yield f"data: {json.dumps({'citations': citation_dicts})}\n\n"
@@ -1541,8 +1703,8 @@ async def query_stream(
                     ),
                     timeout,
                 )
-                for piece in _SSE_CHUNK_RE.findall(_outgoing(answer)):
-                    yield f"data: {json.dumps({'token': piece})}\n\n"
+                async for sse_line in _yield_chunked_tokens(answer):
+                    yield sse_line
                 yield f"data: {json.dumps({'citations': _citation_dicts(citations)})}\n\n"
                 return
 

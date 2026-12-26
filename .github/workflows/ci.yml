@@ -26,8 +26,8 @@ jobs:
 
       - name: Install dependencies
         run: |
-          pip install -r requirements-dev.txt
-          pip install -e .
+          pip install -r requirements.txt
+          pip install -e ".[sql]"
 
       - name: Lint with ruff
         run: ruff check src/ tests/ scripts/
@@ -68,7 +68,7 @@ jobs:
 
       - name: Install dependencies
         run: |
-          pip install -r requirements-dev.txt
+          pip install -r requirements.txt
           pip install -e .
 
       # The real embedding and reranker models, so they aren't downloaded on every run.
@@ -81,4 +81,4 @@ jobs:
       # Fails on a drop beyond the tolerance against data/golden_dataset/retrieval_baseline.json.
       # The wider tolerance allows for small numeric differences between machines.
       - name: Check retrieval quality against the baseline
-        run: python -m scripts.evaluate_retrieval --modes vector,hybrid,hybrid_reranked --tolerance 0.05
+        run: python -m scripts.evaluate_retrieval --demo-fixture --modes vector,hybrid,hybrid_reranked --tolerance 0.05

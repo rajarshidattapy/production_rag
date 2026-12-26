@@ -42,6 +42,7 @@ from src.evaluation.dataset import EvalExample, GoldenDataset
 from src.evaluation.metrics import AnswerRelevanceScorer, FaithfulnessScorer
 from src.healing.types import FailureType
 from src.healing.verifier import check_citations, is_refusal
+from src.pipeline import retrieval_owners
 
 logger = logging.getLogger(__name__)
 
@@ -99,6 +100,7 @@ class HealingEvaluator:
         results_dir: Path | str | None = None,
         faithfulness_scorer: Any | None = None,
         relevance_scorer: Any | None = None,
+        owners: tuple[str, ...] | None = None,
     ) -> None:
         self.pipeline = pipeline
         self.dataset = dataset or GoldenDataset(DEFAULT_HEALING_DATASET)
@@ -111,6 +113,7 @@ class HealingEvaluator:
         self.relevance_scorer = relevance_scorer or AnswerRelevanceScorer(
             model=eval_model, provider=eval_provider
         )
+        self.owners = owners
 
     # ------------------------------------------------------------------
 
@@ -130,6 +133,16 @@ class HealingEvaluator:
         return float(faith), float(rel)
 
     def _evaluate(self, ex: EvalExample, use_hybrid: bool, use_reranker: bool) -> HealingEvalRecord:
+        owner_token = retrieval_owners.set(self.owners) if self.owners is not None else None
+        try:
+            return self._evaluate_in_scope(ex, use_hybrid, use_reranker)
+        finally:
+            if owner_token is not None:
+                retrieval_owners.reset(owner_token)
+
+    def _evaluate_in_scope(
+        self, ex: EvalExample, use_hybrid: bool, use_reranker: bool
+    ) -> HealingEvalRecord:
         rec = HealingEvalRecord(
             example_id=ex.id,
             question=ex.question,
@@ -247,6 +260,8 @@ class HealingEvaluator:
         path = self.results_dir / f"healing_eval_{stamp}.json"
         payload = {
             "timestamp": stamp,
+            "dataset_path": str(self.dataset.path),
+            "owners": list(self.owners) if self.owners is not None else None,
             "summary": self.summarize(records),
             "records": [asdict(r) for r in records],
         }

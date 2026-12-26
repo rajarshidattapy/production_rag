@@ -13,7 +13,8 @@ OBSERVABILITY = ROOT / "deploy" / "observability"
 
 
 def test_observability_services_are_optional_and_version_pinned() -> None:
-    services = yaml.safe_load((ROOT / "docker-compose.yml").read_text(encoding="utf-8"))["services"]
+    compose = ROOT / "src" / "deploy" / "docker-compose.yml"
+    services = yaml.safe_load(compose.read_text(encoding="utf-8"))["services"]
     prometheus = services["prometheus"]
     grafana = services["grafana"]
     api = services["api"]
@@ -26,6 +27,12 @@ def test_observability_services_are_optional_and_version_pinned() -> None:
     assert "container_name" not in api
     assert dotenv_values(ROOT / ".env.example")["GRAFANA_ADMIN_PASSWORD"] == ""
     assert api["ports"] == ["${RAG_API_PORT_RANGE:-8000-8009}:8000"]
+    assert services["kafka"]["profiles"] == ["kafka"]
+    for service in (prometheus, grafana):
+        for volume in service["volumes"]:
+            source = volume.split(":", 1)[0]
+            if source.startswith("."):
+                assert (compose.parent / source).resolve().exists()
 
 
 def test_prometheus_discovers_each_api_replica_with_scrape_credentials() -> None:

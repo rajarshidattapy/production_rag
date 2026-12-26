@@ -1,14 +1,41 @@
-# Testing the observability stack
+# Testing
 
-Install the development requirements and run the configuration tests:
+## Kafka ingestion
+
+Run the transport tests with:
+
+    python -m pytest -q tests/test_kafka_ingest_queue.py tests/test_ingest_queue.py
+
+Set RAG_TEST_KAFKA_BOOTSTRAP to a broker listener reachable from the test process to include the live Kafka round trip. The broker in the [Compose profile](deploy.md#optional-kafka-ingestion) listens on the private Compose network.
+
+## Observability profile
 
 ```bash
-python -m pip install -r requirements-dev.txt
-python -m pytest tests/test_observability_stack.py
-docker compose config --quiet
-docker compose --profile observability config --quiet
+python -m pip install -r requirements.txt
+python -m pytest -q tests/test_observability_stack.py
+docker compose -f src/deploy/docker-compose.yml config --quiet
+docker compose -f src/deploy/docker-compose.yml --profile observability --profile kafka config --quiet
 ```
 
-The tests validate profile placement, pinned monitoring images, replica discovery, the Prometheus credential reference, and the dashboard's stream-failure query.
+Use the [observability profile](deploy.md#optional-prometheus-and-grafana) with bearer authentication enabled for a runtime check. Confirm one healthy scrape target per replica at `http://localhost:9090/targets` and find the stream-failure panel in the provisioned Grafana dashboard.
 
-For a runtime check, start the profile as described in [deployment](deploy.md#optional-grafana-and-prometheus), with `RAG_API_KEY` set. Open `http://localhost:9090/targets` and confirm each replica is up. In Grafana, open the provisioned dashboard and verify the stream-failure panel is present.
+## Fast feedback
+
+Install `python -m pip install -e ".[sql]"` before running the full suite or `pytest -q tests/test_text2sql.py`. The SQL tests use a stub PostgreSQL connection and verify authentication and redaction through the HTTP route.
+
+```bash
+pytest -q
+pytest -q tests/test_evaluation.py
+pytest -q tests/test_text2sql.py
+pytest -q tests/test_deepeval_integration.py
+python -m scripts.evaluate_retrieval --demo-fixture --modes vector,hybrid,hybrid_reranked
+python scripts/operational_drill.py
+```
+
+The test suite covers API behavior, ingestion, retrieval, generation, self-healing, access control, citations, observability, and operations. Retrieval evaluation and the operational drill are complementary checks: the first measures relevance; the second exercises failure and recovery behavior.
+
+Run tests with representative provider credentials only when a test explicitly needs a live provider. Unit and integration tests should stub external LLM calls and use isolated runtime data.
+
+Install `pip install -e ".[deepeval]"` to exercise the real DeepEval metric with a stubbed judge; its optional-library tests skip when DeepEval is absent.
+
+The retrieval evaluation loads embedding models and may download model files. `--demo-fixture` is only for the repository sample corpus; use explicit `--dataset` and `--corpus` paths for a service tenant. The operational drill starts local services and uses temporary data and fake LLM and OTLP endpoints; it prints individual check results, so inspect the report rather than relying only on its process exit status. Run `python scripts/operational_drill.py --out drill-results.json` to retain the results. These checks can take substantially longer than the unit suite.

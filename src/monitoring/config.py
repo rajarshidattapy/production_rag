@@ -5,8 +5,7 @@ import logging
 from pathlib import Path
 from typing import Any
 
-from pydantic import field_validator
-from pydantic_settings import BaseSettings, SettingsConfigDict
+from pydantic_settings import BaseSettings, PydanticBaseSettingsSource, SettingsConfigDict
 
 logger = logging.getLogger(__name__)
 
@@ -21,38 +20,33 @@ class MonitoringSettings(BaseSettings):
 
     # Master switch: when False, nothing in src/monitoring/ is wired in.
     enabled: bool = False
-    langfuse_secret_key: str = ""
-    langfuse_public_key: str = ""
-    langfuse_host: str = "http://localhost:3000"
-    langfuse_release: str = "dev"
     otel_service_name: str = "rag-pipeline"
     otel_exporter_otlp_endpoint: str = "http://localhost:4318"
     pricing_file: str = "pricing.json"
     baseline_dir: str = "data/monitoring"
     query_timeout_seconds: int = 120
-    async_telemetry: bool = True
-    circuit_breaker_threshold: int = 3
-    circuit_breaker_cooldown_seconds: float = 30.0
     otel_export_interval_ms: int = 10000
     otel_export_timeout_ms: int = 5000
-    max_queue_size: int = 10000
 
-    @field_validator("langfuse_secret_key", "langfuse_public_key", mode="before")
     @classmethod
-    def validate_and_strip_keys(cls, v: Any) -> str:
+    def settings_customise_sources(
+        cls,
+        settings_cls: type[BaseSettings],
+        init_settings: PydanticBaseSettingsSource,
+        env_settings: PydanticBaseSettingsSource,
+        dotenv_settings: PydanticBaseSettingsSource,
+        file_secret_settings: PydanticBaseSettingsSource,
+    ) -> tuple[PydanticBaseSettingsSource, ...]:
+        return init_settings, env_settings, dotenv_settings, file_secret_settings
+
+    @classmethod
+    def _normalise_value(cls, v: Any) -> str:
         if not isinstance(v, str):
             return ""
         stripped = v.strip()
-        if stripped and not (
-            stripped.startswith("sk-lf-")
-            or stripped.startswith("pk-lf-")
-            or stripped.startswith("sk-")
-            or stripped.startswith("pk-")
-        ):
+        if stripped and not (stripped.startswith("sk-") or stripped.startswith("pk-")):
             # Do NOT log the key value — even a partial prefix reduces brute-force space.
-            logging.getLogger(__name__).warning(
-                "Monitoring key format might be incorrect (expected sk-lf- or pk-lf- prefix)"
-            )
+            logging.getLogger(__name__).warning("Monitoring value format might be incorrect")
         return stripped
 
 

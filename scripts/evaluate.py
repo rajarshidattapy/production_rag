@@ -2,7 +2,8 @@
 """CLI script to run golden evaluation dataset against the RAG pipeline.
 
 Usage:
-    python scripts/evaluate.py                          # Run evaluation
+    python scripts/evaluate.py --dataset tenant-a.jsonl # Run a corpus-specific evaluation
+    python scripts/evaluate.py --demo-dataset           # Run the bundled sample-corpus demo
     python scripts/evaluate.py --hybrid --reranker       # With Phase 2 features
     python scripts/evaluate.py --fail-on-threshold       # Exit non-zero if below threshold (CI mode)
     python scripts/evaluate.py --create-sample-dataset   # Create a sample dataset first
@@ -21,6 +22,7 @@ import sys
 from typing import Any
 
 from src.config import settings
+from src.deploy.secret_files import secret_value
 from src.evaluation.dataset import GoldenDataset
 from src.evaluation.runner import EvaluationFailed, EvaluationRunner
 from src.pipeline import RAGPipeline
@@ -45,7 +47,21 @@ def main() -> None:
     parser.add_argument(
         "--create-sample-dataset",
         action="store_true",
-        help="Create a sample golden evaluation dataset and exit",
+        help="Write the sample-corpus dataset to --dataset and exit",
+    )
+    dataset_group = parser.add_mutually_exclusive_group()
+    dataset_group.add_argument(
+        "--dataset",
+        help="Golden JSONL curated for the corpus being evaluated (required outside demo mode)",
+    )
+    dataset_group.add_argument(
+        "--demo-dataset",
+        action="store_true",
+        help="Explicitly use the bundled dataset for data/sample_docs only",
+    )
+    parser.add_argument(
+        "--owner",
+        help="Restrict evaluation retrieval to this document owner/account",
     )
     parser.add_argument(
         "--threshold",
@@ -65,6 +81,16 @@ def main() -> None:
         help="LLM provider for the judge model (default: from RAG_LLM_PROVIDER env var)",
     )
     parser.add_argument(
+        "--deepeval-correctness",
+        action="store_true",
+        help="Also score answer correctness against the reference with optional DeepEval",
+    )
+    parser.add_argument(
+        "--deepeval-model",
+        default=settings.llm_model,
+        help="Judge model for DeepEval (default: RAG_LLM_MODEL)",
+    )
+    parser.add_argument(
         "--self-heal",
         action="store_true",
         help="Run the standard evaluation with the self-healing loop enabled",
@@ -79,14 +105,30 @@ def main() -> None:
     )
     parser.add_argument(
         "--healing-dataset",
-        default="data/golden_dataset/healing_dataset.jsonl",
-        help="Dataset used by --healing-report",
+        help="Corpus-specific hard-case dataset used by --healing-report",
     )
     args = parser.parse_args()
 
+    demo_dataset_path = "data/golden_dataset/dataset.jsonl"
+    if args.create_sample_dataset and not args.dataset:
+        parser.error(
+            "--create-sample-dataset requires --dataset so it cannot overwrite the demo fixture"
+        )
+    if (
+        not args.healing_report
+        and not args.create_sample_dataset
+        and not (args.dataset or args.demo_dataset)
+    ):
+        parser.error("--dataset is required; use --demo-dataset only for data/sample_docs")
+    if args.healing_report and not args.healing_dataset:
+        parser.error("--healing-report requires --healing-dataset")
+    if args.healing_report and args.deepeval_correctness:
+        parser.error("--deepeval-correctness is not supported with --healing-report")
+    dataset_path = demo_dataset_path if args.demo_dataset else args.dataset
+
     # Create sample dataset if requested
     if args.create_sample_dataset:
-        dataset = GoldenDataset()
+        dataset = GoldenDataset(dataset_path)
         sample = dataset.create_sample_dataset()
         dataset.save(sample)
         print(f"Sample dataset created with {len(sample)} examples at {dataset.path}")
@@ -95,8 +137,9 @@ def main() -> None:
     # Check for required API keys before instantiating the pipeline
     provider = args.provider or settings.llm_provider
     key_name = "OPENAI_API_KEY" if provider == "openai" else "ANTHROPIC_API_KEY"
-    if not os.environ.get(key_name):
-        print(f"WARNING: Environment variable {key_name} is not set.")
+    configured = settings.openai_api_key if provider == "openai" else settings.anthropic_api_key
+    if not secret_value(key_name, configured):
+        print(f"WARNING: {key_name} is not set, in a secret file or the environment.")
         if os.environ.get("GITHUB_ACTIONS") == "true":
             print(
                 "Running in CI context. Skipping evaluation because API keys are not available (e.g. pull request from fork)."
@@ -151,6 +194,7 @@ def main() -> None:
             eval_provider=args.provider,
             faithfulness_threshold=args.threshold,
             relevance_threshold=settings.relevance_threshold,
+            owners=(args.owner,) if args.owner else None,
         )
         records = evaluator.run(use_hybrid=args.hybrid, use_reranker=args.reranker)
         if not records:
@@ -164,12 +208,22 @@ def main() -> None:
                 json.dump(evaluator.summarize(records), f, indent=2)
         return
 
-    dataset = GoldenDataset()
+    dataset = GoldenDataset(dataset_path)
+    correctness_scorer = None
+    if args.deepeval_correctness:
+        from src.evaluation.deepeval_scorer import DeepEvalCorrectnessScorer
+
+        try:
+            correctness_scorer = DeepEvalCorrectnessScorer(args.provider, args.deepeval_model)
+        except ImportError as exc:
+            parser.error(str(exc))
     runner = EvaluationRunner(
         pipeline=pipeline,
         dataset=dataset,
         faithfulness_threshold=args.threshold,
         eval_provider=args.provider,
+        owners=(args.owner,) if args.owner else None,
+        correctness_scorer=correctness_scorer,
     )
 
     try:

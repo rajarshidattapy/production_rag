@@ -1,4 +1,19 @@
 services:
+  rabbitmq:
+    image: rabbitmq:4.2.9-alpine
+    container_name: rag-rabbitmq
+    environment:
+      RABBITMQ_DEFAULT_USER: rag
+      RABBITMQ_DEFAULT_PASS: rag-local-only
+    # The broker is private to the Compose network; only the API publishes and worker consumes.
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+
   redis:
     image: redis:7.2.17-alpine
     container_name: rag-redis
@@ -10,6 +25,37 @@ services:
       interval: 10s
       timeout: 5s
       retries: 5
+
+  # Optional single-node broker for RAG_INGEST_QUEUE=kafka, private to the Compose network.
+  kafka:
+    image: apache/kafka:4.3.2
+    container_name: rag-kafka
+    profiles: ["kafka"]
+    environment:
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_LISTENERS: PLAINTEXT://:9092,CONTROLLER://:9093
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@localhost:9093
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+      # Ingest jobs need a single-partition topic; the app creates it, this covers auto-create.
+      KAFKA_NUM_PARTITIONS: 1
+      KAFKA_LOG_DIRS: /var/lib/kafka/data
+    volumes:
+      # Waiting jobs must survive a broker restart, so the log is kept on a volume.
+      - kafka_data:/var/lib/kafka/data
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD-SHELL", "/opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server localhost:9092 > /dev/null"]
+      interval: 10s
+      timeout: 10s
+      retries: 10
+      start_period: 20s
 
   chroma:
     image: chromadb/chroma:1.5.9
@@ -39,22 +85,32 @@ services:
 
   api:
     build:
-      context: .
-      dockerfile: Dockerfile
+      context: ../..
+      dockerfile: src/deploy/Dockerfile
     ports:
-      # A range keeps the one-replica default on 8000 and lets `--scale api=N`
-      # publish additional replicas on 8001, 8002, and so on.
+      # Use the first available host port for each replica, starting at 8000.
       - "${RAG_API_PORT_RANGE:-8000-8009}:8000"
     environment:
       - RAG_CHROMA_HOST=chroma
       - RAG_CHROMA_PORT=8000
       - RAG_REDIS_URL=redis://redis:6379/0
+      - RAG_INGEST_QUEUE=${RAG_INGEST_QUEUE:-rabbitmq}
+      - RAG_KAFKA_BOOTSTRAP_SERVERS=${RAG_KAFKA_BOOTSTRAP_SERVERS:-kafka:9092}
+      - RAG_KAFKA_INGEST_TOPIC
+      - RAG_KAFKA_CONSUMER_GROUP
+      - RAG_KAFKA_TIMEOUT_SECONDS
+      - RAG_KAFKA_CLIENT_CONFIG
+      - RAG_RABBITMQ_URL=${RAG_RABBITMQ_URL:-amqp://rag:rag-local-only@rabbitmq:5672/%2F}
       - RAG_LLM_PROVIDER=${RAG_LLM_PROVIDER:-openai}
       - RAG_LLM_MODEL=${RAG_LLM_MODEL:-gpt-4o-mini}
       - RAG_OPENROUTER_MODE=${RAG_OPENROUTER_MODE:-auto}
       - RAG_API_KEY=${RAG_API_KEY:-}
       - RAG_ALLOW_SIGNUP=${RAG_ALLOW_SIGNUP:-true}
       - RAG_ALLOW_STORE_RESET=${RAG_ALLOW_STORE_RESET:-false}
+      - RAG_MCP_ENABLED=${RAG_MCP_ENABLED:-false}
+      - RAG_MCP_ALLOWED_HOSTS=${RAG_MCP_ALLOWED_HOSTS:-}
+      - RAG_REDACT_ANSWERS
+      - RAG_SOURCE_ROLES
       # Who may set the client address. Use * only once port 8000 is no longer published.
       - FORWARDED_ALLOW_IPS=${FORWARDED_ALLOW_IPS:-127.0.0.1}
       - RAG_SESSION_TTL_HOURS=${RAG_SESSION_TTL_HOURS:-720}
@@ -64,11 +120,17 @@ services:
       - OPENAI_API_KEY=${OPENAI_API_KEY:-}
       - ANTHROPIC_API_KEY=${ANTHROPIC_API_KEY:-}
     volumes:
-      - ./data:/app/data
+      - ../../data:/app/data
+      # Secrets as files, one per variable named in lowercase (openai_api_key, rag_api_key,
+      # rag_rabbitmq_url, ...). A file here wins over the variable above, so production
+      # keeps keys out of .env and `docker inspect`. Owner uid 1001, mode 600.
+      - ../../secrets:/run/secrets:ro
     depends_on:
       chroma:
         condition: service_healthy
       redis:
+        condition: service_healthy
+      rabbitmq:
         condition: service_healthy
     restart: unless-stopped
     healthcheck:
@@ -78,13 +140,53 @@ services:
       retries: 3
       start_period: 30s
 
+  worker:
+    build:
+      context: ../..
+      dockerfile: src/deploy/Dockerfile
+    container_name: rag-index-worker
+    command: ["-m", "src.worker"]
+    healthcheck:
+      disable: true
+    environment:
+      - RAG_CHROMA_HOST=chroma
+      - RAG_CHROMA_PORT=8000
+      - RAG_REDIS_URL=redis://redis:6379/0
+      - RAG_INGEST_QUEUE=${RAG_INGEST_QUEUE:-rabbitmq}
+      - RAG_KAFKA_BOOTSTRAP_SERVERS=${RAG_KAFKA_BOOTSTRAP_SERVERS:-kafka:9092}
+      - RAG_KAFKA_INGEST_TOPIC
+      - RAG_KAFKA_CONSUMER_GROUP
+      - RAG_KAFKA_TIMEOUT_SECONDS
+      - RAG_KAFKA_CLIENT_CONFIG
+      - RAG_RABBITMQ_URL=${RAG_RABBITMQ_URL:-amqp://rag:rag-local-only@rabbitmq:5672/%2F}
+      - RAG_LLM_PROVIDER=${RAG_LLM_PROVIDER:-openai}
+      - RAG_LLM_MODEL=${RAG_LLM_MODEL:-gpt-4o-mini}
+      - RAG_OPENROUTER_MODE=${RAG_OPENROUTER_MODE:-auto}
+      - RAG_ALLOW_STORE_RESET=${RAG_ALLOW_STORE_RESET:-false}
+      - RAG_REDACT_ANSWERS
+      - RAG_SOURCE_ROLES
+      - OPENAI_API_KEY=${OPENAI_API_KEY:-}
+      - ANTHROPIC_API_KEY=${ANTHROPIC_API_KEY:-}
+    volumes:
+      - ../../data:/app/data
+      - ../../secrets:/run/secrets:ro
+    depends_on:
+      chroma:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+    restart: unless-stopped
+    stop_grace_period: 90s
+
   # Optional multi-replica observability. The built-in dashboard is enough for one
   # API process; enable this profile when metrics need aggregating across replicas.
   prometheus:
     image: prom/prometheus:v3.16.0
     profiles: ["observability"]
     environment:
-      RAG_API_KEY: "${RAG_API_KEY:-}"
+      RAG_API_KEY: "${PROMETHEUS_RAG_API_KEY:-${RAG_API_KEY:-}}"
     entrypoint:
       - /bin/sh
       - -ec
@@ -100,7 +202,7 @@ services:
     ports:
       - "127.0.0.1:${PROMETHEUS_PORT:-9090}:9090"
     volumes:
-      - ./deploy/observability/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ../../deploy/observability/prometheus.yml:/etc/prometheus/prometheus.yml:ro
       - prometheus_data:/prometheus
     depends_on:
       api:
@@ -130,8 +232,8 @@ services:
         exec /run.sh "$$@"
       - grafana
     volumes:
-      - ./deploy/observability/grafana/provisioning:/etc/grafana/provisioning:ro
-      - ./deploy/observability/grafana/dashboards:/var/lib/grafana/dashboards:ro
+      - ../../deploy/observability/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ../../deploy/observability/grafana/dashboards:/var/lib/grafana/dashboards:ro
       - grafana_data:/var/lib/grafana
     depends_on:
       - prometheus
@@ -139,5 +241,6 @@ services:
 
 volumes:
   chroma_data:
+  kafka_data:
   prometheus_data:
   grafana_data:
