@@ -8,6 +8,18 @@ docker compose -f src/deploy/docker-compose.yml up --build
 
 The deployment definition runs the API, ingestion worker, RabbitMQ, Redis, and supporting services. Provide secrets through environment variables or mounted secret files; never bake `.env` into an image.
 
+## Optional Kafka ingestion
+
+RabbitMQ is the default ingestion transport. To use Kafka, set `RAG_INGEST_QUEUE=kafka` for both the API and worker. With the bundled broker, run from the repository root:
+
+```bash
+docker compose --env-file .env --profile kafka -f src/deploy/docker-compose.yml up --build
+```
+
+The profile starts a private, single-node Kafka broker with a named data volume. For an external broker, set `RAG_KAFKA_BOOTSTRAP_SERVERS` and use the base Compose command. Use the same single-partition `RAG_KAFKA_INGEST_TOPIC` and `RAG_KAFKA_CONSUMER_GROUP` for the deployment. `RAG_KAFKA_CLIENT_CONFIG` accepts a JSON object with string, number, or boolean values for client settings such as SASL and TLS.
+
+Run the API and worker on a single host with the same local SQLite database and source directory. The worker commits offsets after the job ends and resumes interrupted jobs on redelivery. Drain the current broker before changing transports so its queued jobs can finish. Keep broker access private as described in [security](security.md#kafka-ingest).
+
 ## Text-to-SQL installation
 
 For a production Python install, provide a C compiler, Python development headers, and PostgreSQL client development headers with `pg_config`. Install `python -m pip install -e ".[sql-system]"` to build Psycopg against system libraries. The local development extra bundles the PostgreSQL client libraries. [Psycopg installation guide](https://www.psycopg.org/psycopg3/docs/basic/install.html)
@@ -49,7 +61,7 @@ Use this as the release gate, not as a claim that every deployment is automatica
 
 ## Explicit decisions
 
-Choose and document: retention policy, access model, per-user cost limits, incident owner, rollback procedure, and data-deletion process. Review [feature.md](feature.md) for known gaps before setting a production launch date.
+Choose and document: retention policy, access model, per-user cost limits, incident owner, rollback procedure, and data-deletion process.
 
 
 

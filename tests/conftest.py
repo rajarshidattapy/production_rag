@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import sys
+from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from threading import Event
@@ -53,10 +54,13 @@ def isolate_chroma_path(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None
 
 
 @pytest.fixture(autouse=True)
-def local_ingest_worker(monkeypatch: pytest.MonkeyPatch) -> Event:
+def local_ingest_worker(
+    isolate_chroma_path: None, monkeypatch: pytest.MonkeyPatch
+) -> Iterator[Event]:
     """Exercise API/worker behavior without requiring RabbitMQ in unit tests."""
     from src import api
 
+    monkeypatch.setattr(api._settings, "ingest_queue", "rabbitmq")
     shutdown = Event()
     executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="test-index-worker")
     futures = []

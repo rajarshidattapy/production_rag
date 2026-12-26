@@ -26,6 +26,37 @@ services:
       timeout: 5s
       retries: 5
 
+  # Optional single-node broker for RAG_INGEST_QUEUE=kafka, private to the Compose network.
+  kafka:
+    image: apache/kafka:4.3.2
+    container_name: rag-kafka
+    profiles: ["kafka"]
+    environment:
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_LISTENERS: PLAINTEXT://:9092,CONTROLLER://:9093
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@localhost:9093
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+      # Ingest jobs need a single-partition topic; the app creates it, this covers auto-create.
+      KAFKA_NUM_PARTITIONS: 1
+      KAFKA_LOG_DIRS: /var/lib/kafka/data
+    volumes:
+      # Waiting jobs must survive a broker restart, so the log is kept on a volume.
+      - kafka_data:/var/lib/kafka/data
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD-SHELL", "/opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server localhost:9092 > /dev/null"]
+      interval: 10s
+      timeout: 10s
+      retries: 10
+      start_period: 20s
+
   chroma:
     image: chromadb/chroma:1.5.9
     container_name: rag-chromadb
@@ -63,6 +94,12 @@ services:
       - RAG_CHROMA_HOST=chroma
       - RAG_CHROMA_PORT=8000
       - RAG_REDIS_URL=redis://redis:6379/0
+      - RAG_INGEST_QUEUE=${RAG_INGEST_QUEUE:-rabbitmq}
+      - RAG_KAFKA_BOOTSTRAP_SERVERS=${RAG_KAFKA_BOOTSTRAP_SERVERS:-kafka:9092}
+      - RAG_KAFKA_INGEST_TOPIC
+      - RAG_KAFKA_CONSUMER_GROUP
+      - RAG_KAFKA_TIMEOUT_SECONDS
+      - RAG_KAFKA_CLIENT_CONFIG
       - RAG_RABBITMQ_URL=${RAG_RABBITMQ_URL:-amqp://rag:rag-local-only@rabbitmq:5672/%2F}
       - RAG_LLM_PROVIDER=${RAG_LLM_PROVIDER:-openai}
       - RAG_LLM_MODEL=${RAG_LLM_MODEL:-gpt-4o-mini}
@@ -115,10 +152,17 @@ services:
       - RAG_CHROMA_HOST=chroma
       - RAG_CHROMA_PORT=8000
       - RAG_REDIS_URL=redis://redis:6379/0
+      - RAG_INGEST_QUEUE=${RAG_INGEST_QUEUE:-rabbitmq}
+      - RAG_KAFKA_BOOTSTRAP_SERVERS=${RAG_KAFKA_BOOTSTRAP_SERVERS:-kafka:9092}
+      - RAG_KAFKA_INGEST_TOPIC
+      - RAG_KAFKA_CONSUMER_GROUP
+      - RAG_KAFKA_TIMEOUT_SECONDS
+      - RAG_KAFKA_CLIENT_CONFIG
       - RAG_RABBITMQ_URL=${RAG_RABBITMQ_URL:-amqp://rag:rag-local-only@rabbitmq:5672/%2F}
       - RAG_LLM_PROVIDER=${RAG_LLM_PROVIDER:-openai}
       - RAG_LLM_MODEL=${RAG_LLM_MODEL:-gpt-4o-mini}
       - RAG_OPENROUTER_MODE=${RAG_OPENROUTER_MODE:-auto}
+      - RAG_ALLOW_STORE_RESET=${RAG_ALLOW_STORE_RESET:-false}
       - RAG_REDACT_ANSWERS
       - RAG_SOURCE_ROLES
       - OPENAI_API_KEY=${OPENAI_API_KEY:-}
@@ -138,3 +182,4 @@ services:
 
 volumes:
   chroma_data:
+  kafka_data:

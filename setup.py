@@ -25,6 +25,7 @@ setup(
         "openai>=1.0.0",
         "redis[hiredis]>=7.3,<9",
         "pika>=1.3.2,<2",
+        "confluent-kafka>=2.16.1,<3",
     ],
     extras_require={
         "anthropic": ["anthropic>=0.30.0"],

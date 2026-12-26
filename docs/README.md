@@ -31,7 +31,7 @@ Documents -> Loader -> Chunker -> ChromaDB (dense vectors, per language)
                                      |
                                      +-> BM25 index (built on first hybrid query)
 
-POST /ingest/async -> RabbitMQ -> indexing worker -> Loader (one job at a time)
+POST /ingest/async -> RabbitMQ (default) or Kafka -> indexing worker -> Loader (one job at a time)
 
 Query -> Detect language -> Vector search            (default)
                             or Hybrid search         (use_hybrid=true)
@@ -54,7 +54,7 @@ flowchart TD
     UI[Browser UI] -->|PDF only| UPLOAD["POST /upload<br/>checks .pdf extension and size"]
     UPLOAD --> SAVE[Save under data/uploads]
     SAVE --> ASYNC["POST /ingest/async"]
-    ASYNC --> QUEUE[(RabbitMQ)]
+    ASYNC --> QUEUE[(RabbitMQ or Kafka)]
     QUEUE --> WORKER["Indexing worker<br/>one job at a time"]
     WORKER --> INGEST[Ingest]
     SERVER["POST /ingest<br/>or scripts/ingest.py"] -->|path inside the data directory| INGEST
@@ -109,6 +109,8 @@ python -m uvicorn src.api:app --reload
 
 Open `http://localhost:8000`, or use the API documentation at `http://localhost:8000/docs`. For a server-side document, call `POST /ingest`; then call `POST /query` with `{"question": "..."}`.
 
+For opt-in Kafka ingestion and shared job status, see [Kafka deployment](deploy.md#optional-kafka-ingestion).
+
 ## Configuration
 
 Text-to-SQL is optional. Install it for development with `python -m pip install -e ".[sql]"`. See [deployment](deploy.md#text-to-sql-installation) for a system-linked production install.
@@ -131,7 +133,6 @@ Optional DeepEval answer-correctness scoring can be installed and enabled separa
 - [Production readiness](production_ready.md)
 - [Implemented novelties](novelties.md)
 - [Project file map](files.md)
-- [Future work](feature.md)
 
 ## License
 

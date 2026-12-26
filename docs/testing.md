@@ -1,5 +1,13 @@
 # Testing
 
+## Kafka ingestion
+
+Run the transport tests with:
+
+    python -m pytest -q tests/test_kafka_ingest_queue.py tests/test_ingest_queue.py
+
+Set RAG_TEST_KAFKA_BOOTSTRAP to a broker listener reachable from the test process to include the live Kafka round trip. The broker in the [Compose profile](deploy.md#optional-kafka-ingestion) listens on the private Compose network.
+
 ## Fast feedback
 
 Install `python -m pip install -e ".[sql]"` before running the full suite or `pytest -q tests/test_text2sql.py`. The SQL tests use a stub PostgreSQL connection and verify authentication and redaction through the HTTP route.

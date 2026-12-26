@@ -37,7 +37,7 @@ This is a RAG (Retrieval-Augmented Generation) application: it ingests documents
 | Core orchestration | `pipeline.py` (src/pipeline.py)                        | The central RAG flow: load → screen → chunk → index → retrieve → generate → cite; also controls access and document visibility. |
 | Text-to-SQL | `text2sql.py` | Generates and validates restricted PostgreSQL SELECTs and retrieves bounded results with a read-only transaction. Loaded only by the optional SQL route. |
 | Settings           | `config.py` (src/config.py)                                | Reads and validates `RAG_*` environment configuration.                                                                          |
-| Background worker  | `worker.py` (src/worker.py)                                | RabbitMQ consumer that processes queued ingestion jobs.                                                                         |
+| Background worker  | `worker.py` (src/worker.py)                                | RabbitMQ or Kafka consumer that processes queued ingestion jobs.                                                                         |
 | MCP                | `mcp_server.py` (src/mcp\_server.py)                       | Read-only MCP interface for external AI clients: search, ask, inspect passages/sections/documents.                              |
 | Auditing           | `audit.py` (src/audit.py)                                    | Audit logging for security-sensitive operations.                                                                                |
 | Secrets            | `secret_files.py` (src/deploy/secret\_files.py)                     | Supports reading secrets from mounted files, useful in containers/Kubernetes.                                                   |
@@ -56,7 +56,8 @@ This is a RAG (Retrieval-Augmented Generation) application: it ingests documents
 | `chunker.py` (src/ingestion/chunker.py)         | Splits documents into parent sections and retrieval chunks.                                |
 | `metadata.py` (src/ingestion/metadata.py)     | Builds and validates metadata such as versions, hashes, source details, and access fields. |
 | `jobs.py` (src/ingestion/jobs.py)                     | SQLite-backed ingestion-job state, progress, cancellation, retries.                        |
-| `queue.py` (src/ingestion/queue.py)                 | RabbitMQ publishing/consuming for background ingestion.                                    |
+| `queue.py` (src/ingestion/queue.py)                 | RabbitMQ publishing and consumption for background ingestion. |
+| [kafka.py](../src/ingestion/kafka.py) | Optional single-partition Kafka transport and manual offset commits for ingest job IDs. |
 
 
 ### `src/retrieval/` — finding relevant knowledge

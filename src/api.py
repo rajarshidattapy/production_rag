@@ -16,6 +16,7 @@ import logging
 import os
 import re
 import secrets
+import sqlite3
 import threading
 import time
 import uuid
@@ -48,6 +49,7 @@ from src.generation.citations import CitationFormatter
 from src.healing.metrics import HEALING_REGISTRY
 from src.ingestion import screening
 from src.ingestion.jobs import IngestJobStore
+from src.ingestion.kafka import build_kafka_queue
 from src.ingestion.queue import IngestQueueUnavailable, publish_job
 from src.pipeline import SHARED_OWNER, IngestProgress, RAGPipeline, retrieval_owners
 from src.retrieval.vector_store import VectorStoreUnavailableError
@@ -613,6 +615,10 @@ def _warm_up() -> None:
             start = time.perf_counter()
             get_redis_client(_settings.redis_url, _settings.redis_socket_timeout_seconds).ping()
             timings["redis"] = time.perf_counter() - start
+        if _settings.ingest_queue == "kafka":
+            start = time.perf_counter()
+            _kafka_producer.ping()
+            timings["kafka"] = time.perf_counter() - start
     except Exception:
         logger.exception("A model or configured shared-state dependency failed to initialize")
         raise
@@ -632,6 +638,8 @@ def readyz() -> HealthResponse:
             _warm_up_models()
         if _settings.redis_url:
             get_redis_client(_settings.redis_url, _settings.redis_socket_timeout_seconds).ping()
+        if _settings.ingest_queue == "kafka":
+            _kafka_producer.ping()
         pipeline = get_pipeline()
         for lang in ["en", "de", "es"]:
             # Objects built by an earlier call are cached, so ask the database directly.
@@ -911,14 +919,26 @@ def _note_ingest_result_in_chat(job_id: str, status: str, progress: IngestProgre
 def _run_ingest_job(job_id: str, shutdown: threading.Event | None = None) -> str:
     """Execute one broker-delivered job. Called only by the indexing worker."""
     shutdown = shutdown or threading.Event()
+    # Kafka shutdown keeps the offset uncommitted. Leave a waiting job untouched.
+    kafka = _settings.ingest_queue == "kafka"
+    if kafka and shutdown.is_set():
+        return "interrupted"
     job = _find_ingest_job(job_id)
     if job is None:
         logger.warning("Discarding ingest message %s: no job record exists", job_id)
         return "discarded"
     if job.get("status") not in _UNFINISHED_JOB_STATUSES | {"interrupted"}:
-        # RabbitMQ can redeliver after an acknowledgement is lost. Terminal records make
+        # Brokers can redeliver after an acknowledgement is lost. Terminal records make
         # completion idempotent, including chat notes and reset jobs.
         return str(job["status"])
+
+    if kafka:
+        claimed = get_ingest_job_store().update_if_status(
+            job_id, _UNFINISHED_JOB_STATUSES, status="running", error=None
+        )
+        if claimed is None:
+            return "discarded"
+        job = claimed
 
     latest = IngestProgress()
 
@@ -938,21 +958,32 @@ def _run_ingest_job(job_id: str, shutdown: threading.Event | None = None) -> str
         if should_stop():  # cancelled while queued, or the worker is shutting down
             status = stopped_status()
             _note_ingest_result_in_chat(job_id, status, latest)
-            _record_ingest_job(job_id, status=status)
+            if status != "interrupted" or not kafka:
+                _record_ingest_job(job_id, status=status)
             return status
 
-        _record_ingest_job(job_id, status="running", error=None)
+        if not kafka:
+            _record_ingest_job(job_id, status="running", error=None)
+        source_path = _resolve_ingest_source(job["source"])
+        reset = job.get("reset", False)
+        if not isinstance(reset, bool):
+            raise ValueError("Invalid reset flag in the ingest job record.")
+        _refuse_reset_unless_allowed(reset)
         pipeline = get_pipeline()
-        if job.get("reset"):
+        if reset:
+            _refuse_reset_unless_allowed(reset)
             pipeline.reset()
         chunks_ingested = pipeline.ingest(
-            Path(job["source"]),
+            source_path,
             on_progress=on_progress,
             should_stop=should_stop,
             owner=job.get("user_id"),
         )
         total_chunks = pipeline.stats()["chunks_in_store"]
         status = stopped_status() if latest.stopped else "completed"
+        if kafka and status == "interrupted":
+            # The running record remains resumable on Kafka redelivery.
+            return status
         # The note goes first: whoever sees the job end expects to find it in the chat.
         _note_ingest_result_in_chat(job_id, status, latest)
         _record_ingest_job(
@@ -962,14 +993,23 @@ def _run_ingest_job(job_id: str, shutdown: threading.Event | None = None) -> str
             **{**_progress_fields(latest), "chunks_ingested": chunks_ingested},
         )
         return status
+    except sqlite3.Error:
+        raise
     except Exception as exc:
         logger.warning("Ingest job %s failed: %s", job_id, exc)
         _note_ingest_result_in_chat(job_id, "failed", latest)
-        _record_ingest_job(job_id, status="failed", error=str(exc), **_progress_fields(latest))
+        error = str(exc.detail) if isinstance(exc, HTTPException) else str(exc)
+        _record_ingest_job(job_id, status="failed", error=error, **_progress_fields(latest))
         return "failed"
 
 
+_kafka_producer = build_kafka_queue(_settings)
+
+
 def _publish_ingest_job(job_id: str) -> None:
+    if _settings.ingest_queue == "kafka":
+        _kafka_producer.submit(job_id)
+        return
     if not _settings.rabbitmq_url:
         raise IngestQueueUnavailable("RAG_RABBITMQ_URL is not configured.")
     publish_job(_settings.rabbitmq_url, _settings.ingest_queue_name, job_id)
@@ -988,7 +1028,18 @@ def _enqueue_ingest_job(source_path: Path, reset: bool = False, **fields: Any) -
     try:
         _publish_ingest_job(job_id)
     except IngestQueueUnavailable as exc:
-        _record_ingest_job(job_id, status="failed", error=str(exc))
+        if _settings.ingest_queue == "kafka":
+            try:
+                failed = get_ingest_job_store().update_if_status(
+                    job_id, {"pending"}, status="failed", error=str(exc)
+                )
+            except sqlite3.Error:
+                logger.exception("Could not reconcile Kafka delivery for ingest job %s", job_id)
+                return job_id
+            if failed is None:
+                return job_id  # The worker may have claimed or finished the job.
+        else:
+            _record_ingest_job(job_id, status="failed", error=str(exc))
         raise HTTPException(status_code=503, detail=str(exc)) from exc
     return job_id
 
@@ -1019,7 +1070,7 @@ async def ingest_async(
 
     Poll ``GET /ingest/jobs/{job_id}`` for status. Path validation happens
     synchronously before the job is created, so a bad path still fails fast
-    with a 400 rather than surfacing as an async job failure. RabbitMQ delivers
+    with a 400 rather than surfacing as an async job failure. The configured broker delivers
     jobs to the separate indexing worker, one at a time. Text is searchable as
     each batch is stored.
     """
@@ -1061,10 +1112,12 @@ def cancel_ingest_job(
     job_id: str, rag_session: str | None = Cookie(None)
 ) -> IngestJobStatusResponse:
     """Stop a job after its current batch. Text already indexed stays searchable."""
-    job = _job_for_requester(job_id, rag_session)
-    if job.get("status") not in _UNFINISHED_JOB_STATUSES:
+    _job_for_requester(job_id, rag_session)
+    updated = get_ingest_job_store().update_if_status(
+        job_id, _UNFINISHED_JOB_STATUSES, cancel_requested=True
+    )
+    if updated is None:
         raise HTTPException(status_code=409, detail="This job is no longer running.")
-    updated = _record_ingest_job(job_id, cancel_requested=True)
     return _ingest_job_view(job_id, updated)
 
 

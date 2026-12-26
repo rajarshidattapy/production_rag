@@ -12,7 +12,7 @@ import pika
 
 
 class IngestQueueUnavailable(RuntimeError):
-    """A job could not be durably handed to RabbitMQ."""
+    """A job could not be durably handed to the broker."""
 
 
 def _connection_parameters(url: str) -> pika.URLParameters:
