@@ -865,7 +865,9 @@ class RAGPipeline:
         contexts = self._apply_context_budget(contexts)
         yield ("contexts", contexts)
 
-        async for chunk in self.generator.generate_stream(question, contexts):
+        with default_locale(lang):
+            chunks = self.generator.generate_stream(question, contexts)
+        async for chunk in chunks:
             yield ("token", chunk)
 
         yield ("citations", self.citation_formatter.build_citations(contexts))

@@ -367,6 +367,15 @@ class VectorStore:
         """Return the number of chunks in the collection."""
         return self._call("count")
 
+    def version(self) -> str:
+        """Identify the collection; a reset by any process changes this.
+
+        Adding or deleting some of its chunks usually doesn't, so compare ``count()`` too. With
+        Chroma, another process's reset shows only after the next call that reaches the
+        server, such as ``count()``.
+        """
+        return self._collection_call(lambda collection: str(collection.id))
+
     def embedding_cache_stats(self) -> dict[str, int]:
         """Return query-embedding cache hit/miss/size counters for this store."""
         return self._embedding_fn.cache_stats()

@@ -105,6 +105,20 @@ class PgVectorCollection:
                 values,
             )
 
+    @property
+    def id(self) -> str:
+        """The transaction that added the first chunk, so chunks added after a reset differ.
+
+        A chunk that sorts first can also change it, which costs its reader one rebuild.
+        """
+        with connect(self.dsn) as conn:
+            row = conn.execute(
+                "SELECT xmin::text AS added_by FROM rag_vectors WHERE collection = %s "
+                "ORDER BY id LIMIT 1",
+                (self.name,),
+            ).fetchone()
+        return "" if row is None else row["added_by"]
+
     def count(self) -> int:
         with connect(self.dsn) as conn:
             row = conn.execute(

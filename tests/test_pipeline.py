@@ -137,8 +137,7 @@ class TestRAGPipeline:
                 with pytest.raises(LookupError):
                     asyncio.run(answer)
 
-        streamed, plain = prompts
-        assert streamed == plain
+        assert [p.startswith("Sie sind ein hilfreicher") for p in prompts] == [True, True]
 
     def test_ingest_sample_docs(self, sample_docs_dir: Path) -> None:
         pipeline = RAGPipeline()

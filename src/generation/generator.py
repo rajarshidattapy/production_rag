@@ -98,11 +98,18 @@ class Generator:
         """``generate`` without blocking the event loop."""
         return await self._client.complete_async(**self._request(query, contexts, system_prompt))
 
-    async def generate_stream(
+    def generate_stream(
         self, query: str, contexts: list[dict[str, Any]], system_prompt: str | None = None
     ) -> AsyncIterator[str]:
-        """Yield the answer's text chunks as they arrive from the provider."""
-        request = self._client.request_kwargs(**self._request(query, contexts, system_prompt))
+        """Yield the answer's text chunks as they arrive from the provider.
+
+        The prompt is built by this call, not on the first chunk, so it uses the caller's locale.
+        """
+        return self._stream(
+            self._client.request_kwargs(**self._request(query, contexts, system_prompt))
+        )
+
+    async def _stream(self, request: dict[str, Any]) -> AsyncIterator[str]:
         client = self._client.sdk_client(use_async=True)
         if self.provider == "openai":
             async for event in await client.chat.completions.create(**request, stream=True):

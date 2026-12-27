@@ -1,6 +1,6 @@
 # Novelties in this project
 
-This page records implemented capabilities that distinguish the current RAG service. Planned work belongs in [feature.md](feature.md).
+This page records implemented capabilities that distinguish the current RAG service.
 
 ## Retrieval and answers
 

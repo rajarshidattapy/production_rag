@@ -127,6 +127,9 @@ def bench_bm25(n: int) -> None:
         def count(self) -> int:
             return len(self.rows)
 
+        def version(self) -> str:
+            return "bench"
+
         def similarity_search(self, query: str, k: int = 5, where=None) -> list[dict]:
             return []
 

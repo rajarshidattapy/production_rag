@@ -13,6 +13,8 @@ from pathlib import Path
 from typing import Any
 
 from src.generation.generator import get_default_system_prompt
+from src.pipeline import _detect_language
+from src.utils.i18n import default_locale
 from src.utils.usage import UsageTracker, request_usage
 
 from .extensions import BaseExtension, OTelMetricsExtension, OTelTracingExtension
@@ -364,9 +366,9 @@ class MonitoredRAGPipeline:
                     tokens.append(value)
                 elif kind == "citations":
                     answer = "".join(tokens)
-                    prompt = get_default_system_prompt().format(
-                        context=generator._format_context(contexts)
-                    )
+                    with default_locale(_detect_language(question)):  # as the pipeline does
+                        prompt = get_default_system_prompt()
+                    prompt = prompt.format(context=generator._format_context(contexts))
                     used = _count_tokens(f"{prompt}\n{question}", generator.model)
                     made = _count_tokens(answer, generator.model)
                     totals = {"prompt": used, "completion": made, "total": used + made}

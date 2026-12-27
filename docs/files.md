@@ -76,7 +76,7 @@ This is a RAG (Retrieval-Augmented Generation) application: it ingests documents
 | ---------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------ |
 | `vector_store.py` (src/retrieval/vector\_store.py) | Shared ChromaDB and pgvector embedding and retrieval interface, language collections, filtering, deduplication, and vector search. |
 | `pgvector_store.py` (src/retrieval/pgvector_store.py) | PostgreSQL vector collections, metadata filters, and exact cosine search. |
-| `hybrid.py` (src/retrieval/hybrid.py)            | BM25 keyword retrieval plus vector search fused through reciprocal-rank fusion.                  |
+| `hybrid.py` (src/retrieval/hybrid.py)            | BM25 keyword retrieval plus vector search fused through reciprocal-rank fusion; rebuilds its index after a store reset. |
 | `reranker.py` (src/retrieval/reranker.py)    | Cross-encoder reranking to reorder retrieved passages by relevance.                              |
 
 

@@ -544,11 +544,16 @@ class TestReranker:
         from src.retrieval.hybrid import HybridRetriever
 
         def open_store() -> VectorStore:
-            return VectorStore("same_size", tmp_path / "s", backend=backend, postgres_dsn=postgres_dsn)
+            return VectorStore(
+                "same_size", tmp_path / "s", backend=backend, postgres_dsn=postgres_dsn
+            )
 
         def fill(store: VectorStore, word: str) -> None:
             store.add_unsearchable(
-                [Chunk(content=f"{word}{i} text", chunk_id=f"{word}{i}") for i in range(4)]
+                [
+                    Chunk(content=f"{word}{i} text", metadata={"n": i}, chunk_id=f"{word}{i}")
+                    for i in range(4)
+                ]
             )
 
         api, worker = open_store(), open_store()

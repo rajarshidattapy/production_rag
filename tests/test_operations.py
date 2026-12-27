@@ -464,6 +464,33 @@ def test_stream_endpoint_is_traced_when_monitoring_is_enabled(
         assert expected in calls, calls
 
 
+def test_traced_stream_reports_the_prompt_in_the_questions_language(
+    monitored, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pipeline, _ = monitored
+    inner = pipeline._pipeline
+    monkeypatch.setattr(inner._get_vector_store("de"), "similarity_search", _fake_contexts)
+    sent: list[str] = []
+    reported: list[str] = []
+
+    async def tokens(request: dict[str, Any]):
+        sent.append(request["messages"][0]["content"])
+        yield "Antwort [1]."
+
+    monkeypatch.setattr(inner.generator, "_stream", tokens)
+    monkeypatch.setattr(pipeline, "_report_llm_call", lambda prompt, *_: reported.append(prompt))
+
+    async def stream() -> None:
+        async for _ in pipeline.stream_answer(
+            "Was ist die hybride Suche und wie funktioniert sie?"
+        ):
+            pass
+
+    asyncio.run(stream())
+    assert sent[0].startswith("Sie sind ein hilfreicher")
+    assert reported == sent
+
+
 def test_concurrent_queries_keep_separate_token_totals(monitored) -> None:
     import threading
 

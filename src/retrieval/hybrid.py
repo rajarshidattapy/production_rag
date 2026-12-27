@@ -24,7 +24,7 @@ logger = logging.getLogger(__name__)
 _TOKEN_RE = re.compile(r"[a-zA-Z0-9À-ɏ]+")
 
 # Persisted-index format and tokenizer revisions; a mismatch forces a rebuild from the store.
-_FORMAT_VERSION = 3
+_FORMAT_VERSION = 4
 _TOKENIZER_VERSION = 1
 
 # Smallest delta journal we bother compacting back into the base file.
@@ -208,6 +208,7 @@ class HybridRetriever:
         # Guards the index: appends mutate it while searches read it.
         self._index_lock = threading.RLock()
         self._corpus_ids: list[str] = []
+        self._store_version = ""  # The collection these chunks came from; a reset changes it.
         self._stale = False  # Start False to allow loading from disk on query.
         # If disk load fails or misses, search will trigger build_index.
 
@@ -223,6 +224,7 @@ class HybridRetriever:
         """
         bm25 = _InvertedBM25()
         ids: list[str] = []
+        store_version = self.vector_store.version()  # before reading, so a reset meanwhile shows
         for page in self.vector_store.iter_chunks(include_metadata=False):
             ids.extend(c["id"] for c in page)
             bm25.add_documents(self._tokenize(c["document"]) for c in page)
@@ -233,6 +235,7 @@ class HybridRetriever:
             self._bm25 = bm25
             self._corpus_ids = ids
             self._id_set = set(ids)
+            self._store_version = store_version
             self._stale = False
             logger.info("BM25 index built with %d documents", len(ids))
             self._save_index()
@@ -310,6 +313,7 @@ class HybridRetriever:
                 arrays: dict[str, Any] = {
                     "version": np.array([_FORMAT_VERSION]),
                     "tokenizer": np.array([_TOKENIZER_VERSION]),
+                    "store_version": np.array([self._store_version]),
                     "ids": np.frombuffer(ids_json, dtype=np.uint8),
                     **self._bm25.to_arrays(),
                 }
@@ -393,6 +397,7 @@ class HybridRetriever:
                         self.persist_path,
                     )
                     return False
+                store_version = str(z["store_version"][0])
                 ids: list[str] = json.loads(z["ids"].tobytes().decode("utf-8"))
                 bm25 = _InvertedBM25.from_arrays(
                     z["terms"], z["offsets"], z["postings"], z["doc_len"]
@@ -417,6 +422,7 @@ class HybridRetriever:
 
             with self._index_lock:
                 self._bm25, self._corpus_ids, self._id_set = bm25, ids, seen
+                self._store_version = store_version
                 self._stale = False
             self._base_bytes, self._delta_bytes = base_size, delta_size
             logger.info("Loaded BM25 index from %s (%d docs)", self.persist_path, len(ids))
@@ -475,6 +481,7 @@ class HybridRetriever:
     ) -> list[dict[str, Any]]:
         """Run BM25 keyword search, optionally over only the chunks matching ``where``."""
         current_count = self.vector_store.count()
+        store_version = self.vector_store.version()
         allowed = self.vector_store.ids_matching(where) if where else None
 
         with self._index_lock:
@@ -482,8 +489,13 @@ class HybridRetriever:
             if self._bm25 is None and not self._stale:
                 self._load_index()
 
-            # Rebuild if still missing, stale, or count differs from DB
-            if self._bm25 is None or self._stale or len(self._corpus_ids) != current_count:
+            # Rebuild if still missing, stale, or built from other chunks than the DB holds now
+            if (
+                self._bm25 is None
+                or self._stale
+                or len(self._corpus_ids) != current_count
+                or self._store_version != store_version
+            ):
                 self.build_index()
             assert self._bm25 is not None
 
