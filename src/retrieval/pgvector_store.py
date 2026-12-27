@@ -39,6 +39,7 @@ def _metadata_filter(where: dict[str, Any] | None) -> tuple[str, list[Any]]:
         operators = value if isinstance(value, dict) else {"$eq": value}
         for operator, operand in operators.items():
             if operator in ("$eq", "$ne"):
+                comparison = "=" if operator == "$eq" else "IS DISTINCT FROM"
                 clauses.append(
                     f"(metadata ? %s::text AND (metadata -> %s::text) {comparison} %s)"
                 )
