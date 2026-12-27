@@ -10,6 +10,8 @@ import re
 from collections import Counter
 from collections.abc import Callable
 
+from src.config import settings
+
 # Bump when the rules change, so chunks screened under older rules can be found.
 RULES_VERSION = 1
 
@@ -205,6 +207,11 @@ def redact(text: str, *, credentials: bool, pii: bool) -> tuple[str, Counter[str
         text, counts = _apply(text, _PII_RULES, replace=True)
         found.update(counts)
     return text, found
+
+
+def outgoing(text: str) -> str:
+    """Text as it may leave the service: redacted when RAG_REDACT_ANSWERS is on."""
+    return redact(text, credentials=True, pii=True)[0] if settings.redact_answers else text
 
 
 def pii_types(text: str) -> list[str]:

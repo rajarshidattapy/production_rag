@@ -24,7 +24,7 @@ python -m scripts.evaluate --dataset tenant-a/golden.jsonl --owner tenant-a --fa
 python -m scripts.evaluate_retrieval --dataset tenant-a/golden.jsonl --corpus tenant-a/documents --modes vector,hybrid,hybrid_reranked
 ```
 
-For the repository's sample corpus only, use `--demo-dataset` for answer evaluation or `--demo-fixture` for retrieval evaluation. To copy the demo fixture for review, run `python -m scripts.evaluate --create-sample-dataset --dataset tenant-a/golden.jsonl`; it will not overwrite the checked-in fixture. Baseline-vs-healing evaluation likewise requires `--healing-dataset <path>` and honors `--owner`.
+For the repository's sample corpus only, use `--demo-dataset` for answer evaluation or `--demo-fixture` for retrieval evaluation. To copy the demo fixture for review, run `python -m scripts.evaluate --create-sample-dataset --dataset tenant-a/golden.jsonl`; it copies `data/golden_dataset/dataset.jsonl` and will not overwrite it. Baseline-vs-healing evaluation likewise requires `--healing-dataset <path>` and honors `--owner`.
 
 ## Optional DeepEval correctness
 

@@ -5,6 +5,8 @@ from __future__ import annotations
 import contextvars
 import gettext
 import logging
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 
 logger = logging.getLogger(__name__)
@@ -15,6 +17,7 @@ _current_translation: contextvars.ContextVar[
     gettext.NullTranslations | gettext.GNUTranslations | None
 ] = contextvars.ContextVar("current_translation", default=None)
 
+_LOCALE_DIR = str(Path(__file__).parent.parent / "translator")
 _NULL_TRANSLATIONS = gettext.NullTranslations()
 
 
@@ -36,16 +39,24 @@ def set_locale(lang: str) -> contextvars.Token:
 
     Returns a Token that can be used to restore the previous translation.
     """
-    localedir = Path(__file__).parent.parent / "translator"
     try:
         translation = gettext.translation(
-            domain="messages",
-            localedir=str(localedir),
-            languages=[lang],
-            fallback=True,
+            domain="messages", localedir=_LOCALE_DIR, languages=[lang], fallback=True
         )
     except Exception:
         logger.debug("Failed to load translation catalog for %s, falling back", lang)
-        translation = gettext.NullTranslations()
-
+        translation = _NULL_TRANSLATIONS
     return _current_translation.set(translation)
+
+
+@contextmanager
+def default_locale(lang: str) -> Iterator[None]:
+    """Use ``lang`` for this block, unless the request already chose a language."""
+    if isinstance(get_translation(), gettext.GNUTranslations):
+        yield
+        return
+    token = set_locale(lang)
+    try:
+        yield
+    finally:
+        _current_translation.reset(token)

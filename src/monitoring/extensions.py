@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import logging
 import threading
+from collections.abc import Callable
 from typing import Any
 
 from .config import settings
@@ -20,7 +21,6 @@ class BaseExtension:
 
     def on_query_start(self, question: str, metadata: dict[str, Any]) -> None:
         """Called when a query execution begins."""
-        pass
 
     def on_query_end(
         self,
@@ -31,11 +31,9 @@ class BaseExtension:
         cost: float,
     ) -> None:
         """Called when a query execution completes successfully."""
-        pass
 
     def on_query_error(self, exc: Exception) -> None:
         """Called when a query execution raises an exception."""
-        pass
 
     def on_step_start(
         self,
@@ -44,7 +42,6 @@ class BaseExtension:
         metadata: dict[str, Any],
     ) -> None:
         """Called when a sub-step (e.g. retrieve, rerank, generate) starts."""
-        pass
 
     def on_step_end(
         self,
@@ -54,11 +51,9 @@ class BaseExtension:
         metadata: dict[str, Any] | None = None,
     ) -> None:
         """Called when a sub-step completes successfully."""
-        pass
 
     def on_step_error(self, step_name: str, exc: Exception) -> None:
         """Called when a sub-step raises an exception."""
-        pass
 
     def on_generation_llm_call(
         self,
@@ -71,11 +66,29 @@ class BaseExtension:
         cost: float,
     ) -> None:
         """Called when generator.generate completes a model call."""
-        pass
 
     def on_first_token(self, ttft: float) -> None:
         """Called when the first token is received in a streaming query."""
-        pass
+
+
+def _safely(fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
+    """Call ``fn``. A telemetry failure must never break the query path."""
+    try:
+        return fn(*args, **kwargs)
+    except Exception as e:
+        logger.warning("Telemetry backend error: %s", e)
+        return None
+
+
+class _OpenSpans(threading.local):
+    """This thread's open spans by step name, each with the context manager that closes it."""
+
+    def __init__(self) -> None:
+        self.spans: dict[str, tuple[Any, Any]] = {}
+
+
+# The root span's key. A step could share the name "query", so it isn't that.
+_ROOT = ""
 
 
 class OTelTracingExtension(BaseExtension):
@@ -83,52 +96,36 @@ class OTelTracingExtension(BaseExtension):
 
     def __init__(self, tracer: Tracer | None = None) -> None:
         self.tracer = tracer or Tracer()
-        self._local = threading.local()
+        self._open = _OpenSpans()
 
-    @property
-    def _ctx(self) -> Any:
-        return getattr(self._local, "ctx", None)
+    def _start(self, key: str, name: str, input: dict[str, Any], metadata: dict[str, Any]) -> None:
+        def start() -> None:
+            context = self.tracer.trace_step(name, input=input, metadata=metadata)
+            self._open.spans[key] = (context, context.__enter__())
 
-    @_ctx.setter
-    def _ctx(self, val: Any) -> None:
-        self._local.ctx = val
+        _safely(start)
 
-    @property
-    def _span(self) -> Any:
-        return getattr(self._local, "span", None)
+    def _end(self, key: str, output: dict[str, Any], metadata: dict[str, Any] | None) -> None:
+        context, span = self._open.spans.pop(key, (None, None))
+        if context is None:
+            return
 
-    @_span.setter
-    def _span(self, val: Any) -> None:
-        self._local.span = val
+        def end() -> None:
+            span["output"] = output
+            if metadata:
+                # Reassigned rather than updated, so the OTel adapter records it.
+                span["metadata"] = {**span["metadata"], **metadata}
+            context.__exit__(None, None, None)
 
-    @property
-    def _step_contexts(self) -> dict[str, Any]:
-        if not hasattr(self._local, "step_contexts"):
-            self._local.step_contexts = {}
-        return self._local.step_contexts
+        _safely(end)
 
-    @property
-    def _step_spans(self) -> dict[str, Any]:
-        if not hasattr(self._local, "step_spans"):
-            self._local.step_spans = {}
-        return self._local.step_spans
-
-    @staticmethod
-    def _execute(fn: Any, *args: Any, **kwargs: Any) -> None:
-        # A telemetry failure must never break the query path.
-        try:
-            fn(*args, **kwargs)
-        except Exception as e:
-            logger.warning("OTel tracing backend error: %s", e)
+    def _fail(self, key: str, exc: Exception) -> None:
+        context, _ = self._open.spans.pop(key, (None, None))
+        if context is not None:
+            _safely(context.__exit__, type(exc), exc, exc.__traceback__)
 
     def on_query_start(self, question: str, metadata: dict[str, Any]) -> None:
-        try:
-            self._ctx = self.tracer.trace_step(
-                "query", input={"question": question}, metadata=metadata
-            )
-            self._span = self._ctx.__enter__()
-        except Exception as e:
-            logger.warning("Failed to start query trace: %s", e)
+        self._start(_ROOT, "query", {"question": question}, metadata)
 
     def on_query_end(
         self,
@@ -138,38 +135,15 @@ class OTelTracingExtension(BaseExtension):
         tokens: dict[str, int],
         cost: float,
     ) -> None:
-        if not hasattr(self, "_span") or not hasattr(self, "_ctx"):
-            return
-
-        def task():
-            output_val = {"answer": answer, "citations_count": len(citations)}
-            self._span["output"] = output_val
-            self._ctx.__exit__(None, None, None)
-
-        self._execute(task)
+        self._end(_ROOT, {"answer": answer, "citations_count": len(citations)}, None)
 
     def on_query_error(self, exc: Exception) -> None:
-        if not hasattr(self, "_span") or not hasattr(self, "_ctx"):
-            return
-
-        def task():
-            self._ctx.__exit__(type(exc), exc, exc.__traceback__)
-
-        self._execute(task)
+        self._fail(_ROOT, exc)
 
     def on_step_start(
-        self,
-        step_name: str,
-        input_data: dict[str, Any],
-        metadata: dict[str, Any],
+        self, step_name: str, input_data: dict[str, Any], metadata: dict[str, Any]
     ) -> None:
-        try:
-            ctx = self.tracer.trace_step(step_name, input=input_data, metadata=metadata)
-            span = ctx.__enter__()
-            self._step_contexts[step_name] = ctx
-            self._step_spans[step_name] = span
-        except Exception as e:
-            logger.warning("Failed to start span for %s: %s", step_name, e)
+        self._start(step_name, step_name, input_data, metadata)
 
     def on_step_end(
         self,
@@ -178,31 +152,10 @@ class OTelTracingExtension(BaseExtension):
         elapsed: float,
         metadata: dict[str, Any] | None = None,
     ) -> None:
-        ctx = self._step_contexts.pop(step_name, None)
-        span = self._step_spans.pop(step_name, None)
-        if not ctx or not span:
-            return
-
-        def task():
-            span["output"] = output_data
-            if metadata:
-                span["metadata"].update(metadata)
-                # Reassign so the OTel adapter records the augmented metadata.
-                span["metadata"] = span["metadata"]
-            ctx.__exit__(None, None, None)
-
-        self._execute(task)
+        self._end(step_name, output_data, metadata)
 
     def on_step_error(self, step_name: str, exc: Exception) -> None:
-        ctx = self._step_contexts.pop(step_name, None)
-        self._step_spans.pop(step_name, None)
-        if not ctx:
-            return
-
-        def task():
-            ctx.__exit__(type(exc), exc, exc.__traceback__)
-
-        self._execute(task)
+        self._fail(step_name, exc)
 
     def on_generation_llm_call(
         self,
@@ -214,26 +167,18 @@ class OTelTracingExtension(BaseExtension):
         usage: dict[str, int],
         cost: float,
     ) -> None:
-        active_span = None
         if self.tracer._active_spans:
-            active_span = self.tracer._active_spans[-1]
-
-        if active_span:
-
-            def task():
-                self.tracer.capture_generation(
-                    span=active_span,
-                    model=model,
-                    provider=provider,
-                    prompt=prompt,
-                    query=query,
-                    response=response,
-                    prompt_tokens=usage.get("prompt_tokens", 0),
-                    completion_tokens=usage.get("completion_tokens", 0),
-                    total_tokens=usage.get("total_tokens", 0),
-                )
-
-            self._execute(task)
+            _safely(
+                self.tracer.capture_generation,
+                span=self.tracer._active_spans[-1],
+                model=model,
+                provider=provider,
+                prompt=prompt,
+                query=query,
+                response=response,
+                cost=cost,
+                **usage,
+            )
 
 
 class OTelMetricsExtension(BaseExtension):
@@ -241,15 +186,6 @@ class OTelMetricsExtension(BaseExtension):
 
     def __init__(self, metrics: MetricsCollector | None = None) -> None:
         self.metrics = metrics or MetricsCollector(enabled=settings.enabled, prefix="rag")
-
-    def _execute(self, fn: Any, *args: Any, **kwargs: Any) -> None:
-        # A telemetry failure must never break the query path. The underlying MetricsCollector
-        # methods already keep their own local latencies/costs/counts regardless of whether
-        # the OTel meter is configured, so nothing further is needed here on failure.
-        try:
-            fn(*args, **kwargs)
-        except Exception as e:
-            logger.warning("OTel Collector connection error: %s", e)
 
     def on_query_end(
         self,
@@ -259,35 +195,17 @@ class OTelMetricsExtension(BaseExtension):
         tokens: dict[str, int],
         cost: float,
     ) -> None:
-        self._execute(self.metrics.record_latency, "query_total", elapsed)
-        self._execute(self.metrics.record_query_count)
-        self._execute(self.metrics.record_context_count, len(citations))
-        self._execute(
-            self.metrics.record_tokens,
-            tokens.get("prompt", 0),
-            tokens.get("completion", 0),
-            tokens.get("total", 0),
-        )
-        self._execute(self.metrics.record_cost, cost)
+        _safely(self.metrics.record_latency, "query_total", elapsed)
+        _safely(self.metrics.record_query_count)
+        _safely(self.metrics.record_context_count, len(citations))
+        _safely(self.metrics.record_tokens, tokens)
+        _safely(self.metrics.record_cost, cost)
 
     def on_query_error(self, exc: Exception) -> None:
-        self._execute(self.metrics.record_error, "query", type(exc).__name__)
+        _safely(self.metrics.record_error, "query_total", type(exc).__name__)
 
     def on_first_token(self, ttft: float) -> None:
-        if not self.metrics.enabled:
-            return
-
-        def record_ttft():
-            if not hasattr(self, "_ttft_hist") and self.metrics._meter is not None:
-                self._ttft_hist = self.metrics._meter.create_histogram(
-                    name=f"{self.metrics.prefix}_time_to_first_token_seconds",
-                    description="Time to first token in streaming queries",
-                    unit="s",
-                )
-            if hasattr(self, "_ttft_hist"):
-                self._ttft_hist.record(ttft)
-
-        self._execute(record_ttft)
+        _safely(self.metrics.record_first_token, ttft)
 
     def on_step_end(
         self,
@@ -296,10 +214,10 @@ class OTelMetricsExtension(BaseExtension):
         elapsed: float,
         metadata: dict[str, Any] | None = None,
     ) -> None:
-        self._execute(self.metrics.record_latency, step_name, elapsed)
+        _safely(self.metrics.record_latency, step_name, elapsed)
 
     def on_step_error(self, step_name: str, exc: Exception) -> None:
-        self._execute(self.metrics.record_error, step_name, type(exc).__name__)
+        _safely(self.metrics.record_error, step_name, type(exc).__name__)
 
 
 class GuardrailExtension(BaseExtension):

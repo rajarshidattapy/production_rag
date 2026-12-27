@@ -15,6 +15,8 @@ import re
 import string
 import threading
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 
 from psycopg import Connection
@@ -137,13 +139,42 @@ class PromptStore:
     def _connect(self):
         return connect(self.dsn)
 
-    @staticmethod
-    def _check_name(name: str) -> None:
+    @contextmanager
+    def _locked(self, name: str) -> Iterator[Connection[Row]]:
+        """A transaction that is the only one changing prompt ``name``."""
         if not _NAME_RE.fullmatch(name):
             raise PromptValidationError(
                 "Prompt names must start with a lowercase letter and contain only "
                 "lowercase letters, digits, dots, underscores, or hyphens."
             )
+        with self._connect() as conn:
+            conn.execute("SELECT pg_advisory_xact_lock(192144982, hashtext(%s))", (name,))
+            yield conn
+
+    @staticmethod
+    def _active_hash(conn: Connection[Row], name: str) -> str | None:
+        row = conn.execute("SELECT hash FROM active_prompts WHERE name = %s", (name,)).fetchone()
+        return str(row["hash"]) if row else None
+
+    @staticmethod
+    def _point_to(
+        conn: Connection[Row], name: str, previous: str | None, digest: str, action: str, actor: str
+    ) -> None:
+        """Make ``digest`` the active version and record who changed it."""
+        now = time.time()
+        conn.execute(
+            "INSERT INTO active_prompts (name, hash, updated_at, updated_by) "
+            "VALUES (%s, %s, %s, %s) ON CONFLICT(name) DO UPDATE SET "
+            "hash = excluded.hash, updated_at = excluded.updated_at, "
+            "updated_by = excluded.updated_by",
+            (name, digest, now, actor),
+        )
+        conn.execute(
+            "INSERT INTO prompt_activations "
+            "(name, from_hash, to_hash, action, actor, created_at) "
+            "VALUES (%s, %s, %s, %s, %s, %s)",
+            (name, previous, digest, action, actor, now),
+        )
 
     def register(
         self,
@@ -154,34 +185,19 @@ class PromptStore:
         actor: str = "application",
     ) -> str:
         """Add an immutable version; initialize new names without replacing active versions."""
-        self._check_name(name)
         validate_prompt(prompt, required_fields)
         digest = prompt_hash(prompt)
         now = time.time()
         fields_json = json.dumps(sorted(required_fields), separators=(",", ":"))
-        with self._connect() as conn:
-            conn.execute("SELECT pg_advisory_xact_lock(192144982, hashtext(%s))", (name,))
+        with self._locked(name) as conn:
             conn.execute(
                 "INSERT INTO prompt_versions "
                 "(name, hash, prompt, required_fields, created_at, created_by) "
                 "VALUES (%s, %s, %s, %s, %s, %s) ON CONFLICT (name, hash) DO NOTHING",
                 (name, digest, prompt, fields_json, now, actor),
             )
-            current = conn.execute(
-                "SELECT hash FROM active_prompts WHERE name = %s", (name,)
-            ).fetchone()
-            if current is None:
-                conn.execute(
-                    "INSERT INTO active_prompts (name, hash, updated_at, updated_by) "
-                    "VALUES (%s, %s, %s, %s)",
-                    (name, digest, now, actor),
-                )
-                conn.execute(
-                    "INSERT INTO prompt_activations "
-                    "(name, from_hash, to_hash, action, actor, created_at) "
-                    "VALUES (%s, NULL, %s, 'initialize', %s, %s)",
-                    (name, digest, actor, now),
-                )
+            if self._active_hash(conn, name) is None:
+                self._point_to(conn, name, None, digest, "initialize", actor)
         return digest
 
     def _matching_hash(self, conn: Connection[Row], name: str, version: str) -> str:
@@ -205,13 +221,8 @@ class PromptStore:
         action: str = "activate",
     ) -> str:
         """Atomically point a prompt name at a validated immutable version."""
-        self._check_name(name)
-        now = time.time()
-        with self._connect() as conn:
-            conn.execute("SELECT pg_advisory_xact_lock(192144982, hashtext(%s))", (name,))
-            return self._activate_locked(
-                conn, name, version, required_fields, actor=actor, action=action, now=now
-            )
+        with self._locked(name) as conn:
+            return self._activate_locked(conn, name, version, required_fields, actor, action)
 
     def _activate_locked(
         self,
@@ -219,10 +230,8 @@ class PromptStore:
         name: str,
         version: str,
         required_fields: tuple[str, ...],
-        *,
         actor: str,
         action: str,
-        now: float,
     ) -> str:
         """Move an active pointer while the caller holds a write transaction."""
         digest = self._matching_hash(conn, name, version)
@@ -232,25 +241,9 @@ class PromptStore:
         ).fetchone()
         assert row is not None
         validate_prompt(str(row["prompt"]), required_fields)
-        current = conn.execute(
-            "SELECT hash FROM active_prompts WHERE name = %s", (name,)
-        ).fetchone()
-        previous = str(current["hash"]) if current else None
-        if previous == digest:
-            return digest
-        conn.execute(
-            "INSERT INTO active_prompts (name, hash, updated_at, updated_by) "
-            "VALUES (%s, %s, %s, %s) ON CONFLICT(name) DO UPDATE SET "
-            "hash = excluded.hash, updated_at = excluded.updated_at, "
-            "updated_by = excluded.updated_by",
-            (name, digest, now, actor),
-        )
-        conn.execute(
-            "INSERT INTO prompt_activations "
-            "(name, from_hash, to_hash, action, actor, created_at) "
-            "VALUES (%s, %s, %s, %s, %s, %s)",
-            (name, previous, digest, action, actor, now),
-        )
+        previous = self._active_hash(conn, name)
+        if previous != digest:
+            self._point_to(conn, name, previous, digest, action, actor)
         return digest
 
     def rollback(
@@ -262,48 +255,28 @@ class PromptStore:
         to_version: str | None = None,
     ) -> str:
         """Activate an explicit version, or the version active immediately beforehand."""
-        self._check_name(name)
-        now = time.time()
-        with self._connect() as conn:
-            conn.execute("SELECT pg_advisory_xact_lock(192144982, hashtext(%s))", (name,))
+        with self._locked(name) as conn:
             if to_version is None:
-                current = conn.execute(
-                    "SELECT hash FROM active_prompts WHERE name = %s", (name,)
-                ).fetchone()
+                current = self._active_hash(conn, name)
                 if current is None:
                     raise PromptNotFoundError(f"No active prompt named {name}.")
                 event = conn.execute(
                     "SELECT from_hash FROM prompt_activations "
                     "WHERE name = %s AND to_hash = %s AND from_hash IS NOT NULL "
                     "ORDER BY id DESC LIMIT 1",
-                    (name, current["hash"]),
+                    (name, current),
                 ).fetchone()
                 if event is None:
                     raise PromptNotFoundError(f"No previous active version exists for {name}.")
                 to_version = str(event["from_hash"])
-            return self._activate_locked(
-                conn,
-                name,
-                to_version,
-                required_fields,
-                actor=actor,
-                action="rollback",
-                now=now,
-            )
+            return self._activate_locked(conn, name, to_version, required_fields, actor, "rollback")
 
     def resolve(self, name: str, fallback: str, required_fields: tuple[str, ...]) -> PromptVersion:
         """Register the code fallback, then return the currently active validated version."""
         self.register(name, fallback, required_fields, actor="application")
-        with self._connect() as conn:
-            row = conn.execute(
-                "SELECT v.*, 1 AS active FROM prompt_versions v "
-                "JOIN active_prompts a ON a.name = v.name AND a.hash = v.hash "
-                "WHERE v.name = %s",
-                (name,),
-            ).fetchone()
-        if row is None:
+        version = self.current(name)
+        if version is None:
             raise PromptNotFoundError(f"No active prompt named {name}.")
-        version = self._version(row)
         validate_prompt(version.prompt, required_fields)
         return version
 
@@ -318,14 +291,13 @@ class PromptStore:
         return self._version(row) if row else None
 
     def versions(self, name: str | None = None) -> list[PromptVersion]:
-        where = "WHERE v.name = %s" if name is not None else ""
-        params = (name,) if name is not None else ()
         with self._connect() as conn:
             rows = conn.execute(
                 "SELECT v.*, CASE WHEN a.hash = v.hash THEN 1 ELSE 0 END AS active "
                 "FROM prompt_versions v LEFT JOIN active_prompts a ON a.name = v.name "
-                f"{where} ORDER BY v.name, v.created_at DESC, v.hash",
-                params,
+                "WHERE %s::text IS NULL OR v.name = %s "
+                "ORDER BY v.name, v.created_at DESC, v.hash",
+                (name, name),
             ).fetchall()
         return [self._version(row) for row in rows]
 
@@ -360,11 +332,9 @@ def get_prompt_store(dsn: str | None = None) -> PromptStore:
 
         dsn = settings.postgres_dsn
     with _stores_lock:
-        store = _stores.get(dsn)
-        if store is None:
-            store = PromptStore(dsn)
-            _stores[dsn] = store
-        return store
+        if dsn not in _stores:
+            _stores[dsn] = PromptStore(dsn)
+        return _stores[dsn]
 
 
 def resolve_prompt(name: str, fallback: str, required_fields: tuple[str, ...]) -> str:

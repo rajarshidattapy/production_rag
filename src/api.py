@@ -19,8 +19,8 @@ import secrets
 import threading
 import time
 import uuid
-from collections.abc import AsyncGenerator, AsyncIterator
-from contextlib import asynccontextmanager
+from collections.abc import AsyncGenerator, AsyncIterator, Iterator
+from contextlib import asynccontextmanager, contextmanager
 from pathlib import Path
 from typing import Annotated, Any, Literal
 
@@ -48,14 +48,15 @@ from src.config import settings as _settings
 from src.database import PostgresUnavailableError, check_postgres
 from src.generation.citations import CitationFormatter
 from src.healing.metrics import HEALING_REGISTRY
-from src.ingestion import screening
 from src.ingestion.jobs import IngestJobStore
 from src.ingestion.kafka import build_kafka_queue
 from src.ingestion.queue import IngestQueueUnavailable, publish_job
+from src.ingestion.screening import outgoing
 from src.pipeline import SHARED_OWNER, IngestProgress, RAGPipeline, retrieval_owners
 from src.retrieval.vector_store import VectorStoreUnavailableError
 from src.shared_state import build_attempt_limiter, close_redis_clients, get_redis_client
-from src.utils.i18n import _
+from src.utils.i18n import _, _current_translation, set_locale
+from src.utils.usage import UsageTracker, request_usage
 
 logger = logging.getLogger(__name__)
 
@@ -82,29 +83,12 @@ def _check_api_key(authorization: str | None = Header(None)) -> None:
 
 
 async def setup_locale(accept_language: str | None = Header(None)):
-    import gettext
-
-    from src.utils.i18n import _current_translation
-
-    lang = "en"
-    if accept_language:
-        parts = [p.split(";")[0].split("-")[0].strip().lower() for p in accept_language.split(",")]
-        for p in parts:
-            if p in ["de", "es", "en"]:
-                lang = p
-                break
-
-    try:
-        translation = gettext.translation(
-            domain="messages",
-            localedir=str(Path(__file__).parent / "translator"),
-            languages=[lang],
-            fallback=True,
-        )
-    except Exception:
-        translation = gettext.NullTranslations()
-
-    token = _current_translation.set(translation)
+    """Answer in the first supported language the client asks for, or in English."""
+    wanted = [
+        part.split(";")[0].split("-")[0].strip().lower()
+        for part in (accept_language or "").split(",")
+    ]
+    token = set_locale(next((lang for lang in wanted if lang in ("de", "es", "en")), "en"))
     try:
         yield
     finally:
@@ -198,9 +182,7 @@ app = FastAPI(
 # key — required for Docker/Kubernetes liveness probes, which never send
 # an Authorization header.
 _auth = Depends(_check_api_key)
-_UI_PATH = Path(__file__).resolve().parents[1] / "index.html"
-_DOCS_UI_PATH = Path(__file__).resolve().parents[1] / "docs.html"
-_DOCS_PATH = Path(__file__).resolve().parents[1] / "docs"
+_ROOT = Path(__file__).resolve().parents[1]
 app.router.routes.append(
     Route("/mcp", _MCPEndpoint(), methods=["GET", "POST", "DELETE"], include_in_schema=False)
 )
@@ -288,12 +270,11 @@ class _PrometheusMiddleware(BaseHTTPMiddleware):
 
 app.add_middleware(_PrometheusMiddleware)
 
-_cors_origins_raw = os.environ.get("RAG_CORS_ORIGINS", "*")
-_cors_origins: list[str] = (
-    ["*"]
-    if _cors_origins_raw.strip() == "*"
-    else [o.strip() for o in _cors_origins_raw.split(",") if o.strip()]
-)
+_cors_origins = [
+    origin.strip()
+    for origin in os.environ.get("RAG_CORS_ORIGINS", "*").split(",")
+    if origin.strip()
+]
 
 app.add_middleware(
     CORSMiddleware,
@@ -307,58 +288,39 @@ app.add_middleware(audit.AuditMiddleware)
 
 
 @app.exception_handler(PostgresUnavailableError)
-async def _postgres_unavailable_handler(_request: Request, _exc: PostgresUnavailableError):
-    return JSONResponse(status_code=503, content={"detail": "PostgreSQL unavailable."})
+async def _postgres_unavailable_handler(_request: Request, _exc: Exception) -> JSONResponse:
+    return JSONResponse({"detail": "PostgreSQL unavailable."}, status_code=503)
 
 
 @app.exception_handler(VectorStoreUnavailableError)
-async def vector_store_unavailable_handler(request: Request, exc: VectorStoreUnavailableError):
+async def vector_store_unavailable_handler(_request: Request, exc: Exception) -> JSONResponse:
     logger.warning("Vector store unavailable: %s", exc)
-    return Response(
-        status_code=503,
-        content='{"detail": "The vector database is unavailable."}',
-        media_type="application/json",
-    )
+    return JSONResponse({"detail": "The vector database is unavailable."}, status_code=503)
 
 
-# --- OpenAI and Anthropic exception handlers ---
-# Both SDKs give their rate-limit, connection, and generic status errors the same names and
-# shape, so one set of handlers covers both providers.
+# The OpenAI and Anthropic SDKs give these errors the same names and shape.
+@app.exception_handler(openai.RateLimitError)
+@app.exception_handler(anthropic.RateLimitError)
+async def _upstream_rate_limit_handler(_request: Request, _exc: Exception) -> JSONResponse:
+    detail = "Rate limit exceeded on upstream LLM provider API."
+    return JSONResponse({"detail": detail}, status_code=429)
 
 
-async def _upstream_rate_limit_handler(request: Request, exc: Exception) -> Response:
-    return Response(
-        status_code=429,
-        content='{"detail": "Rate limit exceeded on upstream LLM provider API."}',
-        media_type="application/json",
-    )
+@app.exception_handler(openai.APIConnectionError)
+@app.exception_handler(anthropic.APIConnectionError)
+async def _upstream_connection_handler(_request: Request, _exc: Exception) -> JSONResponse:
+    detail = "Failed to connect to upstream LLM provider API."
+    return JSONResponse({"detail": detail}, status_code=503)
 
 
-async def _upstream_connection_handler(request: Request, exc: Exception) -> Response:
-    return Response(
-        status_code=503,
-        content='{"detail": "Failed to connect to upstream LLM provider API."}',
-        media_type="application/json",
-    )
+@app.exception_handler(openai.APIStatusError)
+@app.exception_handler(anthropic.APIStatusError)
+async def _upstream_status_handler(
+    _request: Request, exc: openai.APIStatusError | anthropic.APIStatusError
+) -> JSONResponse:
+    detail = f"Upstream LLM provider returned error status: {exc.status_code}."
+    return JSONResponse({"detail": detail}, status_code=429 if exc.status_code == 429 else 502)
 
-
-async def _upstream_status_handler(request: Request, exc: Exception) -> Response:
-    # Only ever called for openai.APIStatusError / anthropic.APIStatusError (see registration
-    # below), both of which set status_code; typed as the base Exception so this matches
-    # add_exception_handler's one non-generic signature for every exception class it's given.
-    code = getattr(exc, "status_code", None)
-    status = 429 if code == 429 else 502
-    return Response(
-        status_code=status,
-        content=f'{{"detail": "Upstream LLM provider returned error status: {code}."}}',
-        media_type="application/json",
-    )
-
-
-for _provider_sdk in (openai, anthropic):
-    app.add_exception_handler(_provider_sdk.RateLimitError, _upstream_rate_limit_handler)
-    app.add_exception_handler(_provider_sdk.APIConnectionError, _upstream_connection_handler)
-    app.add_exception_handler(_provider_sdk.APIStatusError, _upstream_status_handler)
 
 # Build only the pipelines requested, with independent vector stores and BM25 indexes.
 BackendHeader = Annotated[VectorBackend | None, Header(alias="X-RAG-Vector-Backend")]
@@ -547,11 +509,11 @@ def _healing_requested(request: QueryRequest) -> bool:
     return _settings.self_healing_enabled if request.self_heal is None else request.self_heal
 
 
-def _healing_payload(info: Any) -> dict[str, Any]:
-    return info.model_dump(mode="json")
+def _retrieval_options(request: QueryRequest) -> dict[str, Any]:
+    return request.model_dump(include={"top_k", "use_hybrid", "use_reranker"})
 
 
-@app.get("/healthz", response_model=HealthResponse)
+@app.get("/healthz")
 def healthz() -> HealthResponse:
     """Lightweight liveness check that does not load heavy models."""
     return HealthResponse(status="ok")
@@ -561,27 +523,43 @@ def healthz() -> HealthResponse:
 @app.get("/index.html", include_in_schema=False)
 def ui() -> FileResponse:
     """Serve the lightweight local RAG user interface."""
-    return FileResponse(_UI_PATH)
+    return FileResponse(_ROOT / "index.html")
 
 
 @app.get("/docs.html", include_in_schema=False)
 def docs_ui() -> FileResponse:
     """Serve the local documentation browser."""
-    return FileResponse(_DOCS_UI_PATH)
+    return FileResponse(_ROOT / "docs.html")
 
 
 @app.get("/documentation/{name}", include_in_schema=False)
 def documentation(name: str) -> FileResponse:
     """Serve one repository Markdown document without exposing arbitrary files."""
-    if not name.endswith(".md") or Path(name).name != name:
-        raise HTTPException(status_code=404, detail="Documentation not found")
-    path = _DOCS_PATH / name
-    if not path.is_file():
+    path = _ROOT / "docs" / name
+    if not name.endswith(".md") or Path(name).name != name or not path.is_file():
         raise HTTPException(status_code=404, detail="Documentation not found")
     return FileResponse(path, media_type="text/markdown")
 
 
 _models_warm = threading.Event()
+
+
+@contextmanager
+def _timed(timings: dict[str, float], name: str) -> Iterator[None]:
+    """Record how long the block took, if it succeeds."""
+    start = time.perf_counter()
+    yield
+    timings[name] = time.perf_counter() - start
+
+
+def _check_shared_services(timings: dict[str, float]) -> None:
+    """Raise unless Redis and Kafka, where configured, answer."""
+    if _settings.redis_url:
+        with _timed(timings, "redis"):
+            get_redis_client(_settings.redis_url, _settings.redis_socket_timeout_seconds).ping()
+    if _settings.ingest_queue == "kafka":
+        with _timed(timings, "kafka"):
+            _kafka_producer.ping()
 
 
 def _warm_up_models() -> dict[str, float]:
@@ -593,35 +571,14 @@ def _warm_up_models() -> dict[str, float]:
     from src.retrieval.vector_store import _ChromaEmbeddingFunction
 
     timings: dict[str, float] = {}
-    start = time.perf_counter()
-    _ChromaEmbeddingFunction(model_name=_settings.embedding_model).embed_document(["warm up"])
-    timings["embedding_model"] = time.perf_counter() - start
-
-    start = time.perf_counter()
-    _detect_language("Warming up the language detector.")
-    timings["language_detection"] = time.perf_counter() - start
-
+    with _timed(timings, "embedding_model"):
+        _ChromaEmbeddingFunction(model_name=_settings.embedding_model).embed_document(["warm up"])
+    with _timed(timings, "language_detection"):
+        _detect_language("Warming up the language detector.")
     if _settings.warm_up_reranker:
-        start = time.perf_counter()
-        get_pipeline()._get_reranker().rerank("warm up", [{"document": "warm up"}], top_k=1)
-        timings["reranker_model"] = time.perf_counter() - start
+        with _timed(timings, "reranker_model"):
+            get_pipeline()._get_reranker().rerank("warm up", [{"document": "warm up"}], top_k=1)
     _models_warm.set()
-    return timings
-
-
-def _warm_up_search_indexes() -> dict[str, float]:
-    """Open each language's store and load or build its BM25 index. Best effort."""
-    timings: dict[str, float] = {}
-    pipeline = get_pipeline()
-    for lang in ("en", "de", "es"):
-        start = time.perf_counter()
-        try:
-            pipeline._get_hybrid_retriever(lang)
-        except Exception as exc:
-            # The vector database may still be starting. Requests can build the index later.
-            logger.warning("Could not warm up the %s search index: %s", lang, exc)
-            continue
-        timings[f"search_index_{lang}"] = time.perf_counter() - start
     return timings
 
 
@@ -630,18 +587,19 @@ def _warm_up() -> None:
     start = time.perf_counter()
     try:
         timings = _warm_up_models()
-        if _settings.redis_url:
-            start = time.perf_counter()
-            get_redis_client(_settings.redis_url, _settings.redis_socket_timeout_seconds).ping()
-            timings["redis"] = time.perf_counter() - start
-        if _settings.ingest_queue == "kafka":
-            start = time.perf_counter()
-            _kafka_producer.ping()
-            timings["kafka"] = time.perf_counter() - start
+        _check_shared_services(timings)
     except Exception:
         logger.exception("A model or configured shared-state dependency failed to initialize")
         raise
-    timings.update(_warm_up_search_indexes())
+    # Open each language's store and load or build its BM25 index.
+    pipeline = get_pipeline()
+    for lang in ("en", "de", "es"):
+        try:
+            with _timed(timings, f"search_index_{lang}"):
+                pipeline._get_hybrid_retriever(lang)
+        except Exception as exc:
+            # The vector database may still be starting. Requests can build the index later.
+            logger.warning("Could not warm up the %s search index: %s", lang, exc)
     logger.info(
         "Warmed up in %.1f s: %s",
         time.perf_counter() - start,
@@ -649,30 +607,23 @@ def _warm_up() -> None:
     )
 
 
-@app.get("/readyz", response_model=HealthResponse, dependencies=[_auth])
+@app.get("/readyz", dependencies=[_auth])
 def readyz() -> HealthResponse:
     """Readiness probe: models loaded, the database reachable, and the search indexes open."""
     try:
         check_postgres(_settings.postgres_dsn)
         if not _models_warm.is_set():
             _warm_up_models()
-        if _settings.redis_url:
-            get_redis_client(_settings.redis_url, _settings.redis_socket_timeout_seconds).ping()
-        if _settings.ingest_queue == "kafka":
-            _kafka_producer.ping()
+        _check_shared_services({})
         pipeline = get_pipeline()
         for lang in ["en", "de", "es"]:
             # Objects built by an earlier call are cached, so ask the database directly.
             pipeline._get_vector_store(lang).heartbeat()
-            _ = pipeline._get_hybrid_retriever(lang)
-
+            pipeline._get_hybrid_retriever(lang)
         return HealthResponse(status="ok")
     except Exception as exc:
         logger.warning("Readiness check failed: %s", exc)
-        raise HTTPException(
-            status_code=503,
-            detail="Service not ready.",
-        ) from exc
+        raise HTTPException(status_code=503, detail="Service not ready.") from exc
 
 
 @app.get("/stats", response_model=StatsResponse, dependencies=[_auth])
@@ -690,19 +641,12 @@ def metrics() -> Response:
     )
 
 
-def _outgoing(text: str) -> str:
-    """Text as it may leave the service: redacted when RAG_REDACT_ANSWERS is on."""
-    if not _settings.redact_answers:
-        return text
-    return screening.redact(text, credentials=True, pii=True)[0]
-
-
 def _citation_dicts(
     citations: list[Any], backend: VectorBackend | None = None
 ) -> list[dict[str, Any]]:
     backend_field = {"vector_backend": backend} if backend is not None else {}
     return [
-        {**c, **backend_field, "text_snippet": _outgoing(c["text_snippet"])}
+        {**c, **backend_field, "text_snippet": outgoing(c["text_snippet"])}
         for c in CitationFormatter.to_dict(citations)
     ]
 
@@ -765,7 +709,7 @@ def _audit_source(source_path: Path) -> str:
         return source_path.name
 
 
-@app.post("/upload", response_model=UploadResponse, dependencies=[_auth])
+@app.post("/upload", dependencies=[_auth])
 async def upload_pdf(
     request: Request,
     filename: str = Query(..., min_length=1),
@@ -782,22 +726,18 @@ async def upload_pdf(
     if not safe_name.lower().endswith(".pdf"):
         raise HTTPException(status_code=400, detail="Only PDF files can be uploaded.")
 
-    max_bytes = int(_settings.max_file_size_mb * 1024 * 1024)
-    content_length = request.headers.get("content-length")
-    if content_length and int(content_length) > max_bytes:
-        raise HTTPException(
-            status_code=413,
-            detail=f"File exceeds the {_settings.max_file_size_mb:g} MB upload limit.",
-        )
+    def refuse_if_too_large(size: int) -> None:
+        if size > int(_settings.max_file_size_mb * 1024 * 1024):
+            raise HTTPException(
+                status_code=413,
+                detail=f"File exceeds the {_settings.max_file_size_mb:g} MB upload limit.",
+            )
 
+    refuse_if_too_large(int(request.headers.get("content-length") or 0))  # before reading it
     content = await request.body()
     if not content:
         raise HTTPException(status_code=400, detail="The uploaded file is empty.")
-    if len(content) > max_bytes:
-        raise HTTPException(
-            status_code=413,
-            detail=f"File exceeds the {_settings.max_file_size_mb:g} MB upload limit.",
-        )
+    refuse_if_too_large(len(content))
 
     upload_dir = Path(_settings.data_dir).resolve() / "uploads"
     if batch:
@@ -815,7 +755,7 @@ async def upload_pdf(
     )
 
 
-@app.post("/ingest", response_model=IngestResponse, dependencies=[_auth])
+@app.post("/ingest", dependencies=[_auth])
 async def ingest(
     request: IngestRequest,
     rag_session: str | None = Cookie(None),
@@ -893,13 +833,8 @@ def _ingest_job_view(job_id: str, job: dict[str, Any]) -> IngestJobStatusRespons
 
 
 def _progress_fields(progress: IngestProgress) -> dict[str, Any]:
-    return {
-        "files_total": progress.files_total,
-        "files_done": progress.files_done,
-        "files_failed": progress.files_failed,
-        "chunks_ingested": progress.chunks_ingested,
-        "failures": progress.failures,
-    }
+    names = ("files_total", "files_done", "files_failed", "chunks_ingested", "failures")
+    return {name: getattr(progress, name) for name in names}
 
 
 def _ingest_chat_note(
@@ -1040,13 +975,12 @@ def _publish_ingest_job(job_id: str) -> None:
                 "Install the celery extra to use Celery ingestion."
             ) from exc
         submit_ingest_job(job_id)
-        return
-    if _settings.ingest_queue == "kafka":
+    elif _settings.ingest_queue == "kafka":
         _kafka_producer.submit(job_id)
-        return
-    if not _settings.rabbitmq_url:
+    elif not _settings.rabbitmq_url:
         raise IngestQueueUnavailable("RAG_RABBITMQ_URL is not configured.")
-    publish_job(_settings.rabbitmq_url, _settings.ingest_queue_name, job_id)
+    else:
+        publish_job(_settings.rabbitmq_url, _settings.ingest_queue_name, job_id)
 
 
 def _enqueue_ingest_job(
@@ -1111,7 +1045,7 @@ def _job_for_requester(job_id: str, rag_session: str | None) -> dict[str, Any]:
     return job
 
 
-@app.post("/ingest/async", response_model=IngestJobResponse, status_code=202, dependencies=[_auth])
+@app.post("/ingest/async", status_code=202, dependencies=[_auth])
 async def ingest_async(
     request: AsyncIngestRequest,
     rag_session: str | None = Cookie(None),
@@ -1149,7 +1083,7 @@ async def ingest_async(
     return IngestJobResponse(job_id=job_id, status="pending")
 
 
-@app.get("/ingest/jobs/{job_id}", response_model=IngestJobStatusResponse, dependencies=[_auth])
+@app.get("/ingest/jobs/{job_id}", dependencies=[_auth])
 def get_ingest_job(job_id: str, rag_session: str | None = Cookie(None)) -> IngestJobStatusResponse:
     """Return the current status of an async ingestion job."""
     return _ingest_job_view(job_id, _job_for_requester(job_id, rag_session))
@@ -1157,7 +1091,6 @@ def get_ingest_job(job_id: str, rag_session: str | None = Cookie(None)) -> Inges
 
 @app.post(
     "/ingest/jobs/{job_id}/cancel",
-    response_model=IngestJobStatusResponse,
     dependencies=[_auth],
 )
 def cancel_ingest_job(
@@ -1175,7 +1108,6 @@ def cancel_ingest_job(
 
 @app.post(
     "/ingest/jobs/{job_id}/retry",
-    response_model=IngestJobResponse,
     status_code=202,
     dependencies=[_auth],
 )
@@ -1207,7 +1139,6 @@ def retry_ingest_job(job_id: str, rag_session: str | None = Cookie(None)) -> Ing
 
 @app.post(
     "/query",
-    response_model=QueryResponse,
     response_model_exclude_none=True,
     dependencies=[_auth],
 )
@@ -1223,8 +1154,6 @@ async def query(
     verified and repaired before being returned, or the service abstains; the
     ``healing`` field then describes what happened.
     """
-    from src.utils.usage import UsageTracker, request_usage
-
     audit.note(question_chars=len(request.question), self_heal=_healing_requested(request))
     tracker = UsageTracker()
     token = request_usage.set(tracker)
@@ -1238,25 +1167,17 @@ async def query(
             if _healing_requested(request):
                 result = await asyncio.wait_for(
                     pipeline.query_with_healing_async(
-                        request.question,
-                        top_k=request.top_k,
-                        use_hybrid=request.use_hybrid,
-                        use_reranker=request.use_reranker,
+                        request.question, **_retrieval_options(request)
                     ),
                     _query_timeout(),
                 )
                 answer, citations = result.answer, result.citations
-                healing = HealingResponse(**_healing_payload(result.info))
+                healing = HealingResponse(**result.info.model_dump(mode="json"))
                 response.headers["X-RAG-Healing-Status"] = result.info.status
                 response.headers["X-RAG-Healing-Attempts"] = str(result.info.attempts)
             else:
                 answer, citations = await asyncio.wait_for(
-                    pipeline.query_async(
-                        request.question,
-                        top_k=request.top_k,
-                        use_hybrid=request.use_hybrid,
-                        use_reranker=request.use_reranker,
-                    ),
+                    pipeline.query_async(request.question, **_retrieval_options(request)),
                     _query_timeout(),
                 )
         except ValueError as exc:
@@ -1264,18 +1185,17 @@ async def query(
         except TimeoutError as exc:
             raise HTTPException(status_code=504, detail="The query timed out.") from exc
 
-        citation_responses = [
-            CitationResponse(**c) for c in _citation_dicts(citations, vector_backend)
-        ]
-        answer = _outgoing(answer)
-
         # Populate response headers with token usage metrics
         response.headers["X-RAG-Prompt-Tokens"] = str(tracker.prompt_tokens)
         response.headers["X-RAG-Completion-Tokens"] = str(tracker.completion_tokens)
         response.headers["X-RAG-Total-Tokens"] = str(tracker.total_tokens)
         response.headers["X-RAG-LLM-Latency-Sec"] = f"{tracker.total_latency:.4f}"
 
-        return QueryResponse(answer=answer, citations=citation_responses, healing=healing)
+        return QueryResponse(
+            answer=outgoing(answer),
+            citations=[CitationResponse(**c) for c in _citation_dicts(citations, vector_backend)],
+            healing=healing,
+        )
     finally:
         retrieval_owners.reset(owners_token)
         request_usage.reset(token)
@@ -1284,7 +1204,7 @@ async def query(
 def _redact_sql_value(value: Any) -> Any:
     """Redact strings in scalar and structured PostgreSQL results."""
     if isinstance(value, str):
-        return _outgoing(value)
+        return outgoing(value)
     if isinstance(value, (list, tuple)):
         return [_redact_sql_value(item) for item in value]
     if isinstance(value, dict):
@@ -1292,7 +1212,7 @@ def _redact_sql_value(value: Any) -> Any:
     return value
 
 
-@app.post("/query/sql", response_model=SQLQueryResponse, dependencies=[_auth])
+@app.post("/query/sql", dependencies=[_auth])
 async def query_sql(request: SQLQueryRequest) -> SQLQueryResponse:
     """Query the explicitly configured shared read-only database."""
     if not _RAG_API_KEY:
@@ -1324,7 +1244,7 @@ async def query_sql(request: SQLQueryRequest) -> SQLQueryResponse:
     return SQLQueryResponse(**result)
 
 
-@app.get("/chunks/{chunk_id}", response_model=ChunkResponse, dependencies=[_auth])
+@app.get("/chunks/{chunk_id}", dependencies=[_auth])
 def get_chunk(
     chunk_id: str,
     rag_session: str | None = Cookie(None),
@@ -1336,7 +1256,7 @@ def get_chunk(
         raise HTTPException(
             status_code=404, detail="This passage is no longer in the document store."
         )
-    return ChunkResponse(chunk_id=chunk_id, text=_outgoing(chunk["document"]))
+    return ChunkResponse(chunk_id=chunk_id, text=outgoing(chunk["document"]))
 
 
 # ---------------------------------------------------------------------------
@@ -1372,6 +1292,12 @@ def _current_user(rag_session: str | None = Cookie(None)) -> User:
 
 
 _signed_in = Depends(_current_user)
+
+
+def _chat_or_404(chat: dict[str, Any] | None) -> dict[str, Any]:
+    if chat is None:
+        raise HTTPException(status_code=404, detail="No chat found with that ID.")
+    return chat
 
 
 def _client_address(request: Request) -> str:
@@ -1469,7 +1395,7 @@ class ChatImportResponse(BaseModel):
     imported: bool
 
 
-@app.post("/auth/register", response_model=AccountResponse, status_code=201, dependencies=[_auth])
+@app.post("/auth/register", status_code=201, dependencies=[_auth])
 def register(body: RegisterRequest, request: Request, response: Response) -> AccountResponse:
     """Create an account and sign in to it."""
     if not _settings.allow_signup:
@@ -1492,7 +1418,7 @@ def register(body: RegisterRequest, request: Request, response: Response) -> Acc
     return AccountResponse(username=user.username)
 
 
-@app.post("/auth/login", response_model=AccountResponse, dependencies=[_auth])
+@app.post("/auth/login", dependencies=[_auth])
 def login(body: LoginRequest, request: Request, response: Response) -> AccountResponse:
     """Sign in. Repeated failures block the account and the address for a few minutes."""
     address = _client_address(request)
@@ -1523,12 +1449,12 @@ def logout(response: Response, rag_session: str | None = Cookie(None)) -> None:
     response.delete_cookie(_SESSION_COOKIE)
 
 
-@app.get("/auth/me", response_model=AccountResponse, dependencies=[_auth])
+@app.get("/auth/me", dependencies=[_auth])
 def me(user: User = _signed_in) -> AccountResponse:
     return AccountResponse(username=user.username)
 
 
-@app.get("/ingest/jobs", response_model=list[IngestJobStatusResponse], dependencies=[_auth])
+@app.get("/ingest/jobs", dependencies=[_auth])
 def list_ingest_jobs(user: User = _signed_in) -> list[IngestJobStatusResponse]:
     """List your most recent ingest jobs, newest first."""
     jobs = get_ingest_job_store().list_for_user(user.id, limit=50)
@@ -1547,7 +1473,7 @@ def create_chat(body: ChatCreateRequest, user: User = _signed_in) -> dict[str, A
     return store.create_chat(user.id, body.title) if body.title else store.create_chat(user.id)
 
 
-@app.post("/chats/import", response_model=ChatImportResponse, dependencies=[_auth])
+@app.post("/chats/import", dependencies=[_auth])
 def import_chat(body: ChatImportRequest, user: User = _signed_in) -> ChatImportResponse:
     """Copy in a chat saved elsewhere. Sending the same ``import_id`` again changes nothing."""
     audit.note(import_id=body.import_id, messages=len(body.messages))
@@ -1569,10 +1495,7 @@ def import_chat(body: ChatImportRequest, user: User = _signed_in) -> ChatImportR
     dependencies=[_auth],
 )
 def get_chat(chat_id: str, user: User = _signed_in) -> dict[str, Any]:
-    chat = get_chat_store().get_chat(user.id, chat_id)
-    if chat is None:
-        raise HTTPException(status_code=404, detail="No chat found with that ID.")
-    return chat
+    return _chat_or_404(get_chat_store().get_chat(user.id, chat_id))
 
 
 @app.delete("/chats/{chat_id}", status_code=204, dependencies=[_auth])
@@ -1591,10 +1514,7 @@ def delete_chat(chat_id: str, user: User = _signed_in) -> None:
 def add_chat_files(chat_id: str, body: ChatFilesRequest, user: User = _signed_in) -> dict[str, Any]:
     """Record documents that were ingested for this chat."""
     audit.note(files=len(body.filenames))
-    chat = get_chat_store().add_files(user.id, chat_id, body.filenames)
-    if chat is None:
-        raise HTTPException(status_code=404, detail="No chat found with that ID.")
-    return chat
+    return _chat_or_404(get_chat_store().add_files(user.id, chat_id, body.filenames))
 
 
 async def _standalone_question(question: str, messages: list[dict[str, Any]]) -> str:
@@ -1614,7 +1534,6 @@ async def _standalone_question(question: str, messages: list[dict[str, Any]]) ->
 
 @app.post(
     "/chats/{chat_id}/messages",
-    response_model=ChatTurnResponse,
     response_model_exclude_none=True,
     dependencies=[_auth],
 )
@@ -1633,9 +1552,7 @@ async def send_chat_message(
     exists, so a failed query leaves the history unchanged.
     """
     store = get_chat_store()
-    existing = await asyncio.to_thread(store.get_chat, user.id, chat_id)
-    if existing is None:
-        raise HTTPException(status_code=404, detail="No chat found with that ID.")
+    existing = _chat_or_404(await asyncio.to_thread(store.get_chat, user.id, chat_id))
 
     asked = body.question.strip()
     standalone = await _standalone_question(asked, existing["messages"])
@@ -1655,11 +1572,9 @@ async def send_chat_message(
         [c.model_dump(exclude_none=True) for c in result.citations],
         result.healing.model_dump(mode="json", exclude_none=True) if result.healing else None,
     )
-    if chat is None:  # deleted while the answer was being generated
-        raise HTTPException(status_code=404, detail="No chat found with that ID.")
     return ChatTurnResponse(
         **result.model_dump(),
-        chat=ChatSummary(**chat),
+        chat=ChatSummary(**_chat_or_404(chat)),  # it may have been deleted meanwhile
         searched_for=standalone if standalone != asked else None,
     )
 
@@ -1675,10 +1590,15 @@ _SSE_CHUNK_RE = re.compile(r"\S+\s*|\s+")
 
 
 async def _next_event(events: AsyncGenerator[tuple[str, Any], None]) -> tuple[str, Any] | None:
+    # Not ``anext(events, None)``: that raises SystemError under wait_for on Python 3.11.
     try:
         return await anext(events)
     except StopAsyncIteration:
         return None
+
+
+def _sse(**event: Any) -> str:
+    return f"data: {json.dumps(event)}\n\n"
 
 
 @app.post("/query/stream", dependencies=[_auth])
@@ -1713,72 +1633,41 @@ async def query_stream(
     timeout = _query_timeout()
     owners = await asyncio.to_thread(_visible_owners, rag_session)
 
-    async def _yield_chunked_tokens(answer: str) -> AsyncGenerator[str, None]:
-        """Stream an already-complete answer as SSE token events, word by word.
-
-        Used when the full answer has to be computed before anything can be sent (self-healing
-        verifies before it answers; redaction needs the whole text, since a pattern can span
-        two streamed tokens), so clients still render it the same way as live LLM tokens.
-        """
-        for piece in _SSE_CHUNK_RE.findall(_outgoing(answer)):
-            yield f"data: {json.dumps({'token': piece})}\n\n"
+    options = _retrieval_options(request)
 
     async def _event_stream() -> AsyncGenerator[str, None]:
         deadline = None if timeout is None else time.monotonic() + timeout
         # Set here because the body runs while the response is sent, after this route returns.
         retrieval_owners.set(owners)
+        failure = None
         try:
             question = request.question.strip()
             if not question:
-                yield f"data: {json.dumps({'error': 'Question must not be empty.'})}\n\n"
-                yield "data: [DONE]\n\n"
-                return
-
+                raise ValueError("Question must not be empty.")
             if len(question) > RAGPipeline.MAX_QUESTION_LENGTH:
-                yield f"data: {json.dumps({'error': 'Question exceeds maximum length.'})}\n\n"
-                yield "data: [DONE]\n\n"
+                raise ValueError("Question exceeds maximum length.")
+
+            healing = _healing_requested(request)
+            if healing or _settings.redact_answers:
+                # The whole answer comes first: healing verifies it before any is sent, and
+                # redaction needs all of it, since a pattern can span two streamed tokens.
+                if healing:
+                    result = await asyncio.wait_for(
+                        pipeline.query_with_healing_async(question, **options), timeout
+                    )
+                    answer, citations = result.answer, result.citations
+                else:
+                    answer, citations = await asyncio.wait_for(
+                        pipeline.query_async(question, self_heal=False, **options), timeout
+                    )
+                for piece in _SSE_CHUNK_RE.findall(outgoing(answer)):
+                    yield _sse(token=piece)
+                if healing:
+                    yield _sse(healing=result.info.model_dump(mode="json"))
+                yield _sse(citations=_citation_dicts(citations, vector_backend))
                 return
 
-            if _healing_requested(request):
-                result = await asyncio.wait_for(
-                    pipeline.query_with_healing_async(
-                        question,
-                        top_k=request.top_k,
-                        use_hybrid=request.use_hybrid,
-                        use_reranker=request.use_reranker,
-                    ),
-                    timeout,
-                )
-                async for sse_line in _yield_chunked_tokens(result.answer):
-                    yield sse_line
-                yield f"data: {json.dumps({'healing': _healing_payload(result.info)})}\n\n"
-                citation_dicts = _citation_dicts(result.citations, vector_backend)
-                yield f"data: {json.dumps({'citations': citation_dicts})}\n\n"
-                return
-
-            if _settings.redact_answers:
-                # Redaction needs the whole answer: a pattern can span two streamed tokens.
-                answer, citations = await asyncio.wait_for(
-                    pipeline.query_async(
-                        question,
-                        top_k=request.top_k,
-                        use_hybrid=request.use_hybrid,
-                        use_reranker=request.use_reranker,
-                        self_heal=False,
-                    ),
-                    timeout,
-                )
-                async for sse_line in _yield_chunked_tokens(answer):
-                    yield sse_line
-                yield f"data: {json.dumps({'citations': _citation_dicts(citations, vector_backend)})}\n\n"
-                return
-
-            events = pipeline.stream_answer(
-                question,
-                top_k=request.top_k,
-                use_hybrid=request.use_hybrid,
-                use_reranker=request.use_reranker,
-            )
+            events = pipeline.stream_answer(question, **options)
             while True:
                 remaining = None if deadline is None else max(0.0, deadline - time.monotonic())
                 event = await asyncio.wait_for(_next_event(events), remaining)
@@ -1786,32 +1675,28 @@ async def query_stream(
                     break
                 kind, value = event
                 if kind == "token":
-                    yield f"data: {json.dumps({'token': value})}\n\n"
+                    yield _sse(token=value)
                 elif kind == "citations":
-                    # Emit citations as final structured event
-                    citation_dicts = _citation_dicts(value, vector_backend)
-                    yield f"data: {json.dumps({'citations': citation_dicts})}\n\n"
-
+                    yield _sse(citations=_citation_dicts(value, vector_backend))
         except ValueError as exc:
-            yield f"data: {json.dumps({'error': str(exc)})}\n\n"
+            yield _sse(error=str(exc))
         except TimeoutError:
-            _http_stream_errors_total.labels(path="/query/stream", reason="timeout").inc()
-            yield f"data: {json.dumps({'error': 'The query timed out.'})}\n\n"
+            failure = "timeout"
+            yield _sse(error="The query timed out.")
         except VectorStoreUnavailableError:
-            _http_stream_errors_total.labels(path="/query/stream", reason="unavailable").inc()
-            yield f"data: {json.dumps({'error': 'The vector database is unavailable.'})}\n\n"
-        except Exception as exc:
-            _http_stream_errors_total.labels(path="/query/stream", reason="internal").inc()
-            yield f"data: {json.dumps({'error': 'Internal server error during streaming.'})}\n\n"
-            raise exc
+            failure = "unavailable"
+            yield _sse(error="The vector database is unavailable.")
+        except Exception:
+            failure = "internal"
+            yield _sse(error="Internal server error during streaming.")
+            raise
         finally:
+            if failure:
+                _http_stream_errors_total.labels(path="/query/stream", reason=failure).inc()
             yield "data: [DONE]\n\n"
 
     return StreamingResponse(
         _event_stream(),
         media_type="text/event-stream",
-        headers={
-            "Cache-Control": "no-cache",
-            "X-Accel-Buffering": "no",
-        },
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
     )

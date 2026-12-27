@@ -12,9 +12,10 @@ from dataclasses import dataclass
 from functools import lru_cache
 from typing import Any
 
+from psycopg import Connection
 from psycopg.errors import UniqueViolation
 
-from src.database import connect, initialize_schema
+from src.database import Row, connect, initialize_schema
 
 DEFAULT_TITLE = "New chat"
 _TITLE_FROM_QUESTION_CHARS = 42
@@ -88,30 +89,22 @@ def _normalize_username(username: str) -> str:
     return username.strip().lower()
 
 
+def _scrypt(password: str, salt: bytes, n: int, r: int, p: int) -> str:
+    return hashlib.scrypt(
+        password.encode("utf-8"), salt=salt, n=n, r=r, p=p, maxmem=_SCRYPT_MAXMEM
+    ).hex()
+
+
 def _hash_password(password: str) -> str:
     salt = os.urandom(16)
-    derived = hashlib.scrypt(
-        password.encode("utf-8"),
-        salt=salt,
-        n=_SCRYPT_N,
-        r=_SCRYPT_R,
-        p=_SCRYPT_P,
-        maxmem=_SCRYPT_MAXMEM,
-    )
-    return f"scrypt${_SCRYPT_N}${_SCRYPT_R}${_SCRYPT_P}${salt.hex()}${derived.hex()}"
+    derived = _scrypt(password, salt, _SCRYPT_N, _SCRYPT_R, _SCRYPT_P)
+    return f"scrypt${_SCRYPT_N}${_SCRYPT_R}${_SCRYPT_P}${salt.hex()}${derived}"
 
 
 def _verify_password(password: str, stored: str) -> bool:
     _, n, r, p, salt, expected = stored.split("$")
-    derived = hashlib.scrypt(
-        password.encode("utf-8"),
-        salt=bytes.fromhex(salt),
-        n=int(n),
-        r=int(r),
-        p=int(p),
-        maxmem=_SCRYPT_MAXMEM,
-    )
-    return secrets.compare_digest(derived.hex(), expected)
+    derived = _scrypt(password, bytes.fromhex(salt), int(n), int(r), int(p))
+    return secrets.compare_digest(derived, expected)
 
 
 @lru_cache(maxsize=1)
@@ -124,13 +117,28 @@ def _hash_token(token: str) -> str:
 
 
 def _chat_summary(row: dict[str, Any]) -> dict[str, Any]:
-    return {
-        "id": row["id"],
-        "title": row["title"],
-        "files": json.loads(row["files"]),
-        "created_at": row["created_at"],
-        "updated_at": row["updated_at"],
-    }
+    summary = {key: row[key] for key in ("id", "title", "created_at", "updated_at")}
+    return {**summary, "files": json.loads(row["files"])}
+
+
+def _add_messages(
+    conn: Connection[Row], chat_id: str, messages: list[dict[str, Any]], created_at: float
+) -> None:
+    conn.cursor().executemany(
+        "INSERT INTO messages (chat_id, role, text, citations, healing, created_at) "
+        "VALUES (%s, %s, %s, %s, %s, %s)",
+        [
+            (
+                chat_id,
+                m["role"],
+                m["text"],
+                json.dumps(m.get("citations") or []),
+                json.dumps(m["healing"]) if m.get("healing") else None,
+                created_at,
+            )
+            for m in messages
+        ],
+    )
 
 
 class ChatStore:
@@ -308,11 +316,9 @@ class ChatStore:
             **_chat_summary(row),
             "messages": [
                 {
-                    "role": m["role"],
-                    "text": m["text"],
+                    **m,
                     "citations": json.loads(m["citations"]),
                     "healing": json.loads(m["healing"]) if m["healing"] else None,
-                    "created_at": m["created_at"],
                 }
                 for m in messages
             ],
@@ -348,21 +354,13 @@ class ChatStore:
             ).fetchone()
             if row is None:
                 return None
-            conn.execute(
-                "INSERT INTO messages (chat_id, role, text, created_at) VALUES (%s, 'user', %s, %s)",
-                (chat_id, question, now),
-            )
-            conn.execute(
-                "INSERT INTO messages (chat_id, role, text, citations, healing, created_at) "
-                "VALUES (%s, 'assistant', %s, %s, %s, %s)",
-                (
-                    chat_id,
-                    answer,
-                    json.dumps(citations),
-                    json.dumps(healing) if healing else None,
-                    now,
-                ),
-            )
+            answered = {
+                "role": "assistant",
+                "text": answer,
+                "citations": citations,
+                "healing": healing,
+            }
+            _add_messages(conn, chat_id, [{"role": "user", "text": question}, answered], now)
         return _chat_summary(row)
 
     def add_files(
@@ -393,11 +391,7 @@ class ChatStore:
                 "UPDATE chats SET files = %s, updated_at = %s WHERE id = %s",
                 (json.dumps(files), now, chat_id),
             )
-            conn.execute(
-                "INSERT INTO messages (chat_id, role, text, created_at) "
-                "VALUES (%s, 'assistant', %s, %s)",
-                (chat_id, note, now),
-            )
+            _add_messages(conn, chat_id, [{"role": "assistant", "text": note}], now)
         return self.get_chat(user_id, chat_id)
 
     def import_chat(
@@ -423,19 +417,5 @@ class ChatStore:
             )
             if cursor.rowcount == 0:
                 return False
-            conn.cursor().executemany(
-                "INSERT INTO messages (chat_id, role, text, citations, healing, created_at) "
-                "VALUES (%s, %s, %s, %s, %s, %s)",
-                [
-                    (
-                        chat_id,
-                        m["role"],
-                        m["text"],
-                        json.dumps(m.get("citations") or []),
-                        json.dumps(m["healing"]) if m.get("healing") else None,
-                        created_at,
-                    )
-                    for m in messages
-                ],
-            )
+            _add_messages(conn, chat_id, messages, created_at)
         return True

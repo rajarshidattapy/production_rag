@@ -1,6 +1,9 @@
 from __future__ import annotations
 
+import atexit
+import json
 import logging
+import os
 from pathlib import Path
 from typing import Any
 
@@ -25,12 +28,9 @@ class MetricsCollector:
         self.enabled = enabled
         self.prefix = prefix
         self._meter: Any = None
-        self._latency_histograms: dict[str, Any] = {}
-        self._error_counters: dict[str, Any] = {}
-        self._query_counter: Any = None
-        self._context_histogram: Any = None
-        self._cost_histogram: Any = None
-        self._token_histograms: dict[str, Any] = {}
+        # By name without the prefix. Empty when disabled, so recording does nothing.
+        self._histograms: dict[str, Any] = {}
+        self._counters: dict[str, Any] = {}
 
         self.latencies: list[float] = []
         self.costs: list[float] = []
@@ -41,161 +41,104 @@ class MetricsCollector:
             self._init_meter()
 
     def _init_meter(self) -> None:
+        logging.getLogger("opentelemetry").setLevel(logging.ERROR)
         try:
-            import logging
-
-            logging.getLogger("opentelemetry").setLevel(logging.ERROR)
-            logging.getLogger("opentelemetry.exporter.otlp.proto.http.metric_exporter").setLevel(
-                logging.ERROR
-            )
-
             from opentelemetry import metrics
-            from opentelemetry.exporter.otlp.proto.http.metric_exporter import (
-                OTLPMetricExporter,
-            )
+            from opentelemetry.exporter.otlp.proto.http.metric_exporter import OTLPMetricExporter
             from opentelemetry.sdk.metrics import MeterProvider
-            from opentelemetry.sdk.metrics.export import (
-                PeriodicExportingMetricReader,
-            )
-
-            reader = PeriodicExportingMetricReader(
-                OTLPMetricExporter(
-                    endpoint=f"{settings.otel_exporter_otlp_endpoint}/v1/metrics",
-                    timeout=settings.otel_export_timeout_ms // 1000,
-                ),
-                export_interval_millis=settings.otel_export_interval_ms,
-                export_timeout_millis=settings.otel_export_timeout_ms,
-            )
-
-            provider = MeterProvider(metric_readers=[reader])
-            metrics.set_meter_provider(provider)
-
-            import atexit
-
-            atexit.register(provider.shutdown)
-
-            self._meter = metrics.get_meter(settings.otel_service_name)
-
-            for step in ["retrieve", "rerank", "generate", "query_total"]:
-                self._latency_histograms[step] = self._meter.create_histogram(
-                    name=f"{self.prefix}_{step}_latency_seconds",
-                    description=f"Latency of {step} step in seconds",
-                    unit="s",
-                )
-
-            for step in ["retrieve", "rerank", "generate", "query_total"]:
-                self._error_counters[step] = self._meter.create_counter(
-                    name=f"{self.prefix}_{step}_errors_total",
-                    description=f"Total errors in {step} step",
-                    unit="1",
-                )
-
-            self._query_counter = self._meter.create_counter(
-                name=f"{self.prefix}_queries_total",
-                description="Total number of RAG queries",
-                unit="1",
-            )
-
-            self._context_histogram = self._meter.create_histogram(
-                name=f"{self.prefix}_context_chunks_per_query",
-                description="Number of context chunks used per query",
-                unit="1",
-            )
-
-            self._cost_histogram = self._meter.create_histogram(
-                name=f"{self.prefix}_cost_per_query_dollars",
-                description="Estimated cost per query in USD",
-                unit="$",
-            )
-
-            for token_type in ["prompt", "completion", "total"]:
-                self._token_histograms[token_type] = self._meter.create_histogram(
-                    name=f"{self.prefix}_tokens_{token_type}",
-                    description=f"Number of {token_type} tokens per query",
-                    unit="1",
-                )
-
-            logger.info("OTel meter initialised with prefix '%s'", self.prefix)
-
+            from opentelemetry.sdk.metrics.export import PeriodicExportingMetricReader
         except ImportError as exc:
             logger.warning("OTel packages not installed, metrics disabled: %s", exc)
             self.enabled = False
+            return
+
+        reader = PeriodicExportingMetricReader(
+            OTLPMetricExporter(
+                endpoint=f"{settings.otel_exporter_otlp_endpoint}/v1/metrics",
+                timeout=settings.otel_export_timeout_ms // 1000,
+            ),
+            export_interval_millis=settings.otel_export_interval_ms,
+            export_timeout_millis=settings.otel_export_timeout_ms,
+        )
+        provider = MeterProvider(metric_readers=[reader])
+        metrics.set_meter_provider(provider)
+        atexit.register(provider.shutdown)
+        self._meter = metrics.get_meter(settings.otel_service_name)
+
+        for step in ("retrieve", "rerank", "generate", "query_total"):
+            self._histogram(f"{step}_latency_seconds", f"Latency of {step} step in seconds", "s")
+            self._counter(f"{step}_errors_total", f"Total errors in {step} step")
+        self._counter("queries_total", "Total number of RAG queries")
+        self._histogram("context_chunks_per_query", "Number of context chunks used per query")
+        self._histogram("cost_per_query_dollars", "Estimated cost per query in USD", "$")
+        for kind in ("prompt", "completion", "total"):
+            self._histogram(f"tokens_{kind}", f"Number of {kind} tokens per query")
+        self._histogram(
+            "time_to_first_token_seconds", "Time to first token in streaming queries", "s"
+        )
+        logger.info("OTel meter initialised with prefix '%s'", self.prefix)
+
+    def _histogram(self, name: str, description: str, unit: str = "1") -> None:
+        self._histograms[name] = self._meter.create_histogram(
+            name=f"{self.prefix}_{name}", description=description, unit=unit
+        )
+
+    def _counter(self, name: str, description: str) -> None:
+        self._counters[name] = self._meter.create_counter(
+            name=f"{self.prefix}_{name}", description=description, unit="1"
+        )
+
+    def _observe(self, name: str, value: float) -> None:
+        if name in self._histograms:
+            self._histograms[name].record(value)
+
+    def _increment(self, name: str, attributes: dict[str, str] | None = None) -> None:
+        if name in self._counters:
+            self._counters[name].add(1, attributes)
 
     def record_latency(self, step: str, seconds: float) -> None:
-        if step == "query_total" or step == "query":
+        if step == "query_total":
             self.latencies.append(seconds)
-        if not self.enabled or self._meter is None:
-            return
-        if step == "query":
-            step = "query_total"
-        hist = self._latency_histograms.get(step)
-        if hist:
-            hist.record(seconds)
+        self._observe(f"{step}_latency_seconds", seconds)
 
     def record_error(self, step: str, error_type: str) -> None:
         self.errors_count += 1
-        if not self.enabled or self._meter is None:
-            return
-        if step == "query":
-            step = "query_total"
-        counter = self._error_counters.get(step)
-        if counter:
-            counter.add(1, {"error_type": error_type})
+        self._increment(f"{step}_errors_total", {"error_type": error_type})
 
     def record_query_count(self) -> None:
         self.queries_count += 1
-        if not self.enabled or self._meter is None:
-            return
-        self._query_counter.add(1)
+        self._increment("queries_total")
 
     def record_context_count(self, count: int) -> None:
-        if not self.enabled or self._context_histogram is None:
-            return
-        self._context_histogram.record(count)
+        self._observe("context_chunks_per_query", count)
 
     def record_cost(self, cost: float) -> None:
         self.costs.append(cost)
-        if not self.enabled or self._cost_histogram is None:
-            return
-        self._cost_histogram.record(cost)
+        self._observe("cost_per_query_dollars", cost)
 
-    def record_tokens(self, prompt: int, completion: int, total: int) -> None:
-        if not self.enabled:
-            return
-        mapping = {"prompt": prompt, "completion": completion, "total": total}
-        for token_type, value in mapping.items():
-            hist = self._token_histograms.get(token_type)
-            if hist:
-                hist.record(value)
+    def record_tokens(self, tokens: dict[str, int]) -> None:
+        for kind, count in tokens.items():
+            self._observe(f"tokens_{kind}", count)
+
+    def record_first_token(self, seconds: float) -> None:
+        self._observe("time_to_first_token_seconds", seconds)
 
     def export_summary(self, path: str | Path) -> None:
-        import json
+        ordered = sorted(self.latencies)
 
-        if not self.latencies:
-            p50 = 0.0
-            p95 = 0.0
-        else:
-            sorted_lats = sorted(self.latencies)
-            n = len(sorted_lats)
-            p50 = sorted_lats[min(int(n * 0.50), n - 1)]
-            p95 = sorted_lats[min(int(n * 0.95), n - 1)]
-
-        avg_cost = sum(self.costs) / len(self.costs) if self.costs else 0.0
+        def percentile(share: float) -> float:
+            return ordered[min(int(len(ordered) * share), len(ordered) - 1)] if ordered else 0.0
 
         summary = {
-            "p50_latency": p50,
-            "p95_latency": p95,
-            "avg_cost": avg_cost,
+            "p50_latency": percentile(0.50),
+            "p95_latency": percentile(0.95),
+            "avg_cost": sum(self.costs) / len(self.costs) if self.costs else 0.0,
             "total_queries": self.queries_count,
             "errors": self.errors_count,
         }
-
         path = Path(path)
         path.parent.mkdir(parents=True, exist_ok=True)
-        import os
-
-        flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
-        fd = os.open(path, flags, 0o600)
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         with open(fd, "w") as f:
             json.dump(summary, f, indent=2)
         logger.info("Metrics summary exported to %s", path)

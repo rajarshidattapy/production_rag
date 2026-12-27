@@ -61,7 +61,7 @@ This is a RAG (Retrieval-Augmented Generation) application: it ingests documents
 | File                                                                                      | Purpose                                                                                    |
 | ----------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------ |
 | `loader.py` (src/ingestion/loader.py)             | Loads PDF, TXT, Markdown, and JSON files; extracts file/PDF metadata.                      |
-| `screening.py` (src/ingestion/screening.py) | Detects/removes unsafe hidden text, prompt-injection signals, secrets, and PII.            |
+| `screening.py` (src/ingestion/screening.py) | Detects/removes unsafe hidden text, prompt-injection signals, secrets, and PII; redacts outgoing API and MCP text when `RAG_REDACT_ANSWERS` is on. |
 | `chunker.py` (src/ingestion/chunker.py)         | Splits documents into parent sections and retrieval chunks.                                |
 | `metadata.py` (src/ingestion/metadata.py)     | Builds and validates metadata such as versions, hashes, source details, and access fields. |
 | `jobs.py` (src/ingestion/jobs.py)                     | PostgreSQL-backed ingestion jobs, including their target vector database, progress, cancellation, and retries.                        |

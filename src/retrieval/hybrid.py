@@ -278,14 +278,7 @@ class HybridRetriever:
         chunk count).
         """
         self._stale = True
-        for path in (self.persist_path, self._delta_path):
-            if path and path.exists():
-                try:
-                    path.unlink()
-                    logger.info("Removed stale BM25 index file: %s", path)
-                except Exception:
-                    logger.debug("Failed to remove stale BM25 index file", exc_info=True)
-        self._base_bytes = self._delta_bytes = 0
+        self._drop_persisted()
 
     def _drop_persisted(self) -> None:
         for path in (self.persist_path, self._delta_path):
@@ -302,7 +295,7 @@ class HybridRetriever:
         so there is no pickle risk, and restart skips tokenizing the whole corpus. The file
         is written to a temp name and renamed, so a crash never leaves a half-written index.
         """
-        if self.persist_path is None or self._bm25 is None:
+        if self._bm25 is None:
             return
 
         tmp = self.persist_path.with_name(self.persist_path.name + ".tmp")
@@ -370,7 +363,7 @@ class HybridRetriever:
 
     def _load_index(self) -> bool:
         """Load the persisted index (plus journal) from disk. Returns True on success."""
-        if self.persist_path is None or not self.persist_path.exists():
+        if not self.persist_path.exists():
             return False
 
         # Guard against unbounded memory usage from a corrupted/oversized index file.
@@ -462,38 +455,20 @@ class HybridRetriever:
         elif not 0.0 <= alpha <= 1.0:
             raise ValueError(f"alpha must be in [0, 1], got {alpha}")
 
-        # --- BM25 scores ---
         bm25_results = self._bm25_search(query, k, where)
-        bm25_rank = {r["id"]: i for i, r in enumerate(bm25_results)}
-
-        # --- Vector scores ---
         vector_results = self.vector_store.similarity_search(query, k=k, where=where)
+        bm25_rank = {r["id"]: i for i, r in enumerate(bm25_results)}
         vector_rank = {r["id"]: i for i, r in enumerate(vector_results)}
 
-        # --- RRF fusion ---
-        all_ids = set(bm25_rank.keys()) | set(vector_rank.keys())
-
-        rrf_scores: dict[str, float] = {}
-        for doc_id in all_ids:
-            bm25_r = bm25_rank.get(doc_id, k)  # default to worst rank
-            vec_r = vector_rank.get(doc_id, k)
-            # Weighted RRF
-            score = alpha * (1.0 / (self.rrf_k + vec_r + 1)) + (1.0 - alpha) * (
-                1.0 / (self.rrf_k + bm25_r + 1)
-            )
-            rrf_scores[doc_id] = score
-
-        # --- Build result list ---
-        seen_docs = {r["id"]: r for r in vector_results}
-        seen_docs.update({r["id"]: r for r in bm25_results})
-
-        sorted_ids = sorted(rrf_scores, key=lambda x: rrf_scores[x], reverse=True)[:k]
-
-        return [
-            {**seen_docs[doc_id], "score": round(rrf_scores[doc_id], 4)}
-            for doc_id in sorted_ids
-            if doc_id in seen_docs
-        ]
+        # Weighted RRF. A chunk one search missed gets that search's worst rank, k.
+        found = {r["id"]: r for r in [*vector_results, *bm25_results]}
+        scores = {
+            doc_id: alpha / (self.rrf_k + vector_rank.get(doc_id, k) + 1)
+            + (1.0 - alpha) / (self.rrf_k + bm25_rank.get(doc_id, k) + 1)
+            for doc_id in found
+        }
+        best = sorted(found, key=lambda doc_id: scores[doc_id], reverse=True)[:k]
+        return [{**found[doc_id], "score": round(scores[doc_id], 4)} for doc_id in best]
 
     def _bm25_search(
         self, query: str, k: int, where: dict[str, Any] | None = None
@@ -509,18 +484,8 @@ class HybridRetriever:
 
             # Rebuild if still missing, stale, or count differs from DB
             if self._bm25 is None or self._stale or len(self._corpus_ids) != current_count:
-                # Try loading from disk if memory is clean but disk index matches DB count
-                if (
-                    self._bm25 is None
-                    and self._load_index()
-                    and len(self._corpus_ids) == current_count
-                ):
-                    pass
-                else:
-                    self.build_index()
-
-            if self._bm25 is None:
-                raise RuntimeError("BM25 index unavailable after build attempt")
+                self.build_index()
+            assert self._bm25 is not None
 
             if not self._corpus_ids:
                 return []
@@ -547,12 +512,7 @@ class HybridRetriever:
         # The index holds only ids and term postings; text and metadata live in the vector store.
         rows = {r["id"]: r for r in self.vector_store.get_chunks([i for i, _ in hits])}
         return [
-            {
-                "id": doc_id,
-                "document": rows[doc_id]["document"],
-                "metadata": rows[doc_id]["metadata"],
-                "score": round(score, 4),
-            }
+            {**rows[doc_id], "score": round(score, 4)}
             for doc_id, score in hits
             if doc_id in rows  # chunks deleted since indexing are skipped
         ]

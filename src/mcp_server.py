@@ -27,12 +27,13 @@ from pydantic import BaseModel, Field
 
 from src.config import settings
 from src.generation.citations import shorten_snippet
-from src.ingestion import screening
+from src.ingestion.screening import outgoing
 from src.pipeline import (
     _SUPPORTED_LANGUAGES,
     SHARED_OWNER,
+    _within_visible_owners,
     readable,
-    retrieval_owners,
+    reading_as,
     retrieval_unrestricted_only,
 )
 
@@ -119,13 +120,6 @@ class KnowledgeBaseInfo(BaseModel):
     self_healing_by_default: bool
 
 
-def _outgoing(text: str) -> str:
-    """Text as it may leave the service: redacted when RAG_REDACT_ANSWERS is on."""
-    if not settings.redact_answers:
-        return text
-    return screening.redact(text, credentials=True, pii=True)[0]
-
-
 def _iso(timestamp: Any) -> str | None:
     if not isinstance(timestamp, int | float):
         return None
@@ -150,7 +144,7 @@ def _passage(hit: dict[str, Any]) -> Passage:
         page=meta.get("page"),
         section=meta.get("section"),
         score=_score(hit),
-        text=_outgoing(str(hit.get("document", ""))),
+        text=outgoing(str(hit.get("document", ""))),
         injection_suspected=meta.get("injection_suspected") is True,
     )
 
@@ -158,13 +152,12 @@ def _passage(hit: dict[str, Any]) -> Passage:
 @contextmanager
 def _public_scope() -> Iterator[None]:
     """Limit retrieval to what any MCP client may read. Worker threads inherit it."""
-    owners = retrieval_owners.set((SHARED_OWNER,))
     unrestricted = retrieval_unrestricted_only.set(True)
     try:
-        yield
+        with reading_as((SHARED_OWNER,)):
+            yield
     finally:
         retrieval_unrestricted_only.reset(unrestricted)
-        retrieval_owners.reset(owners)
 
 
 def _top_k(value: int) -> int:
@@ -196,8 +189,6 @@ class _DocumentIndex:
 
     @staticmethod
     def _build(stores: list[Any]) -> tuple[list[DocumentSummary], int]:
-        from src.pipeline import _within_visible_owners
-
         groups: dict[str, dict[str, Any]] = {}
         chunks = 0
         where = _within_visible_owners()
@@ -290,45 +281,37 @@ def build_server(get_pipeline: Callable[[], Any]) -> MCPServer:
         """
         pipeline = get_pipeline()
         timeout = settings.query_timeout_seconds if settings.query_timeout_seconds > 0 else None
+        options: dict[str, Any] = {
+            "top_k": _top_k(top_k),
+            "use_hybrid": use_hybrid,
+            "use_reranker": use_reranker,
+        }
         healing: dict[str, Any] | None = None
         with _public_scope():
             try:
                 if pipeline._healing_requested(self_heal):
                     result = await asyncio.wait_for(
-                        pipeline.query_with_healing_async(
-                            question,
-                            top_k=_top_k(top_k),
-                            use_hybrid=use_hybrid,
-                            use_reranker=use_reranker,
-                        ),
-                        timeout,
+                        pipeline.query_with_healing_async(question, **options), timeout
                     )
                     answer, citations = result.answer, result.citations
                     healing = result.info.model_dump(mode="json")
                 else:
                     answer, citations = await asyncio.wait_for(
-                        pipeline.query_async(
-                            question,
-                            top_k=_top_k(top_k),
-                            use_hybrid=use_hybrid,
-                            use_reranker=use_reranker,
-                            self_heal=False,
-                        ),
-                        timeout,
+                        pipeline.query_async(question, self_heal=False, **options), timeout
                     )
             except ValueError as exc:
                 raise ToolError(str(exc)) from exc
             except TimeoutError as exc:
                 raise ToolError("The question took too long to answer. Try again.") from exc
         return GroundedAnswer(
-            answer=_outgoing(answer),
+            answer=outgoing(answer),
             citations=[
                 Citation(
                     number=n,
                     chunk_id=c.chunk_id,
                     document=c.filename,
                     page=c.page,
-                    snippet=shorten_snippet(_outgoing(c.text or c.text_snippet)),
+                    snippet=shorten_snippet(outgoing(c.text or c.text_snippet)),
                     score=None if c.score is None else round(float(c.score), 4),
                 )
                 for n, c in enumerate(citations, start=1)
@@ -364,7 +347,7 @@ def build_server(get_pipeline: Callable[[], Any]) -> MCPServer:
             document=str(parent_meta.get("filename", meta.get("filename", "unknown"))),
             page=parent_meta.get("page", meta.get("page")),
             section=parent_meta.get("section", meta.get("section")),
-            text=_outgoing(str(parent.get("document", ""))),
+            text=outgoing(str(parent.get("document", ""))),
         )
 
     @server.tool(annotations=_READ_ONLY)

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 from typing import Any, Literal
 
@@ -17,8 +18,6 @@ def _extract_json_object(text: str) -> dict[str, Any] | None:
     judge responses containing multiple JSON-like fragments or stray braces
     in explanatory prose don't capture the wrong span.
     """
-    import json
-
     start = text.find("{")
     while start != -1:
         depth = 0
@@ -39,11 +38,9 @@ def _extract_json_object(text: str) -> dict[str, Any] | None:
 
 def _format_context(contexts: list[dict[str, Any]]) -> str:
     """Flatten retrieved contexts into a single evaluable string, numbered by rank."""
-    parts = []
-    for i, ctx in enumerate(contexts, start=1):
-        doc = ctx.get("document", "")
-        parts.append(f"[Context {i}]\n{doc}")
-    return "\n\n".join(parts)
+    return "\n\n".join(
+        f"[Context {i}]\n{ctx.get('document', '')}" for i, ctx in enumerate(contexts, start=1)
+    )
 
 
 ANSWER_RELEVANCE_JUDGE_PROMPT = """You are an expert evaluator of AI answer quality. Your task is to determine whether the given answer is relevant and directly addresses the user's question.
@@ -95,12 +92,10 @@ A faithful answer must:
 """
 
 
-class FaithfulnessScorer:
-    """Scores answer faithfulness by checking claims against retrieved context.
+class _Judge:
+    """An evaluator LLM that reviews a pipeline's output and answers in JSON."""
 
-    Uses an LLM-as-judge approach: an evaluator LLM reviews the answer against
-    the context and produces a faithfulness score.
-    """
+    max_tokens = 512
 
     def __init__(
         self,
@@ -111,27 +106,35 @@ class FaithfulnessScorer:
         self.provider = provider
         self._client = LLMClient(provider=provider, model=model)
 
-    def score(
-        self,
-        answer: str,
-        contexts: list[dict[str, Any]],
-    ) -> dict[str, Any]:
-        """Evaluate faithfulness of an answer against its supporting context.
+    def _call_judge_llm(self, prompt: str) -> str:
+        return self._client.complete(prompt=prompt, temperature=0.0, max_tokens=self.max_tokens)
 
-        Args:
-            answer: The generated answer text.
-            contexts: The retrieved context chunks used to generate the answer.
 
-        Returns:
-            Dict with keys: faithful (bool), faithfulness_score (float),
-            unsupported_claims (list), explanation (str).
-        """
-        context_text = self._format_context(contexts)
-        prompt = FAITHFULNESS_JUDGE_PROMPT.format(context=context_text, answer=answer)
+def _parse_verdict(text: str, flag: str, score_key: str, **extra: Any) -> dict[str, Any]:
+    """The judge's JSON, or a guess at its true/false ``flag`` when it didn't answer in JSON."""
+    parsed = _extract_json_object(text)
+    if parsed is not None:
+        return parsed
+    logger.warning("Failed to parse judge response as JSON, using heuristic fallback")
+    lowered = text.lower()
+    verdict = "true" in lowered and "false" not in lowered.split(flag)[-1][:10]
+    return {
+        flag: verdict,
+        score_key: 1.0 if verdict else 0.0,
+        **extra,
+        "explanation": "Parsed via fallback (non-JSON response)",
+    }
 
-        response_text = self._call_judge_llm(prompt)
-        result = self._parse_response(response_text)
 
+class FaithfulnessScorer(_Judge):
+    """Scores whether every claim in an answer is supported by the retrieved context."""
+
+    _format_context = staticmethod(_format_context)
+
+    def score(self, answer: str, contexts: list[dict[str, Any]]) -> dict[str, Any]:
+        """Return faithful (bool), faithfulness_score, unsupported_claims, and explanation."""
+        prompt = FAITHFULNESS_JUDGE_PROMPT.format(context=_format_context(contexts), answer=answer)
+        result = self._parse_response(self._call_judge_llm(prompt))
         logger.info(
             "Faithfulness score: %.2f, faithful: %s",
             result.get("faithfulness_score", 0.0),
@@ -139,73 +142,20 @@ class FaithfulnessScorer:
         )
         return result
 
-    # ------------------------------------------------------------------
-    # Provider integration
-    # ------------------------------------------------------------------
-
-    def _call_judge_llm(self, prompt: str) -> str:
-        """Call the judge LLM (reuses the same provider as generation)."""
-        return self._client.complete(prompt=prompt, temperature=0.0, max_tokens=512)
-
-    # ------------------------------------------------------------------
-    # Helpers
-    # ------------------------------------------------------------------
-
-    @staticmethod
-    def _format_context(contexts: list[dict[str, Any]]) -> str:
-        """Flatten retrieved contexts into a single evaluable string."""
-        return _format_context(contexts)
-
     @staticmethod
     def _parse_response(text: str) -> dict[str, Any]:
-        """Parse the LLM judge's JSON response, with fallback."""
-        parsed = _extract_json_object(text)
-        if parsed is not None:
-            return parsed
-
-        # Fallback: heuristic parsing
-        logger.warning("Failed to parse judge response as JSON, using heuristic fallback")
-        is_faithful = (
-            "true" in text.lower() and "false" not in text.lower().split("faithful")[-1][:10]
-        )
-        return {
-            "faithful": is_faithful,
-            "faithfulness_score": 1.0 if is_faithful else 0.0,
-            "unsupported_claims": [],
-            "explanation": "Parsed via fallback (non-JSON response)",
-        }
+        return _parse_verdict(text, "faithful", "faithfulness_score", unsupported_claims=[])
 
 
-class AnswerRelevanceScorer:
-    """Scores whether a generated answer is relevant to the original question.
+class AnswerRelevanceScorer(_Judge):
+    """Scores whether an answer addresses the question that was asked."""
 
-    Uses an LLM-as-judge approach: an evaluator LLM reviews the question and
-    answer pair and produces a relevance score between 0.0 and 1.0.
-    """
-
-    def __init__(
-        self,
-        model: str = "gpt-4o-mini",
-        provider: Literal["openai", "anthropic"] = "openai",
-    ) -> None:
-        self.model = model
-        self.provider = provider
-        self._client = LLMClient(provider=provider, model=model)
+    max_tokens = 256
 
     def score(self, question: str, answer: str) -> dict[str, Any]:
-        """Evaluate whether the answer is relevant to the question.
-
-        Args:
-            question: The original user question.
-            answer: The generated answer to evaluate.
-
-        Returns:
-            Dict with keys: relevant (bool), relevance_score (float), explanation (str).
-        """
+        """Return relevant (bool), relevance_score, and explanation."""
         prompt = ANSWER_RELEVANCE_JUDGE_PROMPT.format(question=question, answer=answer)
-        response_text = self._call_judge_llm(prompt)
-        result = self._parse_response(response_text)
-
+        result = self._parse_response(self._call_judge_llm(prompt))
         logger.info(
             "Answer relevance score: %.2f, relevant: %s",
             result.get("relevance_score", 0.0),
@@ -213,26 +163,9 @@ class AnswerRelevanceScorer:
         )
         return result
 
-    def _call_judge_llm(self, prompt: str) -> str:
-        """Call the judge LLM."""
-        return self._client.complete(prompt=prompt, temperature=0.0, max_tokens=256)
-
     @staticmethod
     def _parse_response(text: str) -> dict[str, Any]:
-        """Parse the LLM judge's JSON response, with fallback."""
-        parsed = _extract_json_object(text)
-        if parsed is not None:
-            return parsed
-
-        logger.warning("Failed to parse relevance judge response as JSON, using heuristic fallback")
-        is_relevant = (
-            "true" in text.lower() and "false" not in text.lower().split("relevant")[-1][:10]
-        )
-        return {
-            "relevant": is_relevant,
-            "relevance_score": 1.0 if is_relevant else 0.0,
-            "explanation": "Parsed via fallback (non-JSON response)",
-        }
+        return _parse_verdict(text, "relevant", "relevance_score")
 
 
 # Prompt used to judge per-chunk relevance for Context Precision
@@ -273,7 +206,7 @@ CONTEXT_RECALL_JUDGE_PROMPT = """You are an expert evaluator of retrieval comple
 """
 
 
-class ContextPrecisionScorer:
+class ContextPrecisionScorer(_Judge):
     """Scores retrieval precision: are the retrieved chunks relevant, and are
     relevant chunks ranked higher than irrelevant ones?
 
@@ -285,15 +218,6 @@ class ContextPrecisionScorer:
     trusting a self-reported LLM score — more robust to judge arithmetic
     mistakes, and matches RAGAS's actual methodology.
     """
-
-    def __init__(
-        self,
-        model: str = "gpt-4o-mini",
-        provider: Literal["openai", "anthropic"] = "openai",
-    ) -> None:
-        self.model = model
-        self.provider = provider
-        self._client = LLMClient(provider=provider, model=model)
 
     def score(self, question: str, contexts: list[dict[str, Any]]) -> dict[str, Any]:
         """Score retrieval precision for a question against its retrieved contexts.
@@ -314,8 +238,7 @@ class ContextPrecisionScorer:
         prompt = CONTEXT_PRECISION_JUDGE_PROMPT.format(
             question=question, numbered_chunks=numbered_chunks, num_chunks=len(contexts)
         )
-        response_text = self._call_judge_llm(prompt)
-        parsed = _extract_json_object(response_text)
+        parsed = _extract_json_object(self._call_judge_llm(prompt))
         verdicts = self._normalize_verdicts(parsed, len(contexts))
         score = self._average_precision(verdicts)
 
@@ -327,9 +250,6 @@ class ContextPrecisionScorer:
             if parsed
             else "Failed to parse judge response as JSON.",
         }
-
-    def _call_judge_llm(self, prompt: str) -> str:
-        return self._client.complete(prompt=prompt, temperature=0.0, max_tokens=512)
 
     @staticmethod
     def _normalize_verdicts(parsed: dict[str, Any] | None, expected_len: int) -> list[bool]:
@@ -359,7 +279,7 @@ class ContextPrecisionScorer:
         return round(precision_sum / relevant_count, 4)
 
 
-class ContextRecallScorer:
+class ContextRecallScorer(_Judge):
     """Scores retrieval completeness: does the retrieved context cover
     everything needed to reconstruct the reference (golden) answer?
 
@@ -370,14 +290,7 @@ class ContextRecallScorer:
     relevance which only need the generated answer.
     """
 
-    def __init__(
-        self,
-        model: str = "gpt-4o-mini",
-        provider: Literal["openai", "anthropic"] = "openai",
-    ) -> None:
-        self.model = model
-        self.provider = provider
-        self._client = LLMClient(provider=provider, model=model)
+    max_tokens = 768
 
     def score(self, reference_answer: str, contexts: list[dict[str, Any]]) -> dict[str, Any]:
         """Score retrieval recall for a reference answer against retrieved contexts.
@@ -385,12 +298,10 @@ class ContextRecallScorer:
         Returns a dict with keys: context_recall_score (float),
         statements (list[dict] with "statement"/"attributed" keys), explanation (str).
         """
-        context_text = _format_context(contexts)
         prompt = CONTEXT_RECALL_JUDGE_PROMPT.format(
-            reference_answer=reference_answer, context=context_text
+            reference_answer=reference_answer, context=_format_context(contexts)
         )
-        response_text = self._call_judge_llm(prompt)
-        parsed = _extract_json_object(response_text)
+        parsed = _extract_json_object(self._call_judge_llm(prompt))
         statements = self._normalize_statements(parsed)
 
         if not statements:
@@ -407,13 +318,8 @@ class ContextRecallScorer:
         return {
             "context_recall_score": score,
             "statements": statements,
-            "explanation": parsed.get("explanation", "")
-            if parsed
-            else "Failed to parse judge response as JSON.",
+            "explanation": (parsed or {}).get("explanation", ""),
         }
-
-    def _call_judge_llm(self, prompt: str) -> str:
-        return self._client.complete(prompt=prompt, temperature=0.0, max_tokens=768)
 
     @staticmethod
     def _normalize_statements(parsed: dict[str, Any] | None) -> list[dict[str, Any]]:
@@ -421,14 +327,11 @@ class ContextRecallScorer:
         raw_statements = parsed.get("statements") if parsed else None
         if not isinstance(raw_statements, list):
             return []
-        normalized = []
-        for item in raw_statements:
-            if not isinstance(item, dict):
-                continue
-            normalized.append(
-                {
-                    "statement": str(item.get("statement", "")),
-                    "attributed": bool(item.get("attributed", False)),
-                }
-            )
-        return normalized
+        return [
+            {
+                "statement": str(item.get("statement", "")),
+                "attributed": bool(item.get("attributed", False)),
+            }
+            for item in raw_statements
+            if isinstance(item, dict)
+        ]

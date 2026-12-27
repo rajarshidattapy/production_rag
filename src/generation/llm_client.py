@@ -9,14 +9,13 @@ from __future__ import annotations
 
 import os
 import time
-from typing import TYPE_CHECKING, Any, Literal
+from collections.abc import Callable
+from functools import partial
+from typing import Any, Literal
 
 from src.deploy.secret_files import secret_value
 from src.utils.retry import async_retry_with_backoff, retry_with_backoff
 from src.utils.usage import request_usage
-
-if TYPE_CHECKING:
-    from openai.types.chat import ChatCompletionMessageParam
 
 OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
 
@@ -69,54 +68,6 @@ def uses_openrouter(model: str) -> bool:
     return api_key.startswith("sk-or-") or "/" in model.strip()
 
 
-# ---------------------------------------------------------------------------
-# Provider-specific request building and response parsing, shared by the sync
-# and async call methods below (the only thing that differs between those is
-# the `await`s, which Python gives no way to share).
-# ---------------------------------------------------------------------------
-
-
-def _openai_messages(prompt: str, system: str | None) -> list[ChatCompletionMessageParam]:
-    messages: list[ChatCompletionMessageParam] = []
-    if system:
-        messages.append({"role": "system", "content": system})
-    messages.append({"role": "user", "content": prompt})
-    return messages
-
-
-def _openai_usage(response: Any) -> tuple[int, int]:
-    usage = getattr(response, "usage", None)
-    if not usage:
-        return 0, 0
-    return getattr(usage, "prompt_tokens", 0), getattr(usage, "completion_tokens", 0)
-
-
-def _anthropic_create_kwargs(
-    model: str, prompt: str, system: str | None, max_tokens: int
-) -> dict[str, Any]:
-    kwargs: dict[str, Any] = {
-        "model": model,
-        "messages": [{"role": "user", "content": prompt}],
-        "max_tokens": max_tokens,
-    }
-    if system:
-        kwargs["system"] = system
-    return kwargs
-
-
-def _anthropic_usage(response: Any) -> tuple[int, int]:
-    usage = getattr(response, "usage", None)
-    if not usage:
-        return 0, 0
-    return getattr(usage, "input_tokens", 0), getattr(usage, "output_tokens", 0)
-
-
-def _record_usage(prompt_tokens: int, completion_tokens: int, latency: float) -> None:
-    tracker = request_usage.get()
-    if tracker is not None:
-        tracker.add_call(prompt_tokens, completion_tokens, latency)
-
-
 class LLMClient:
     """Thin wrapper around the OpenAI and Anthropic chat/messages APIs.
 
@@ -156,6 +107,58 @@ class LLMClient:
             options["base_url"] = OPENROUTER_BASE_URL
         return options
 
+    def sdk_client(self, *, use_async: bool, **options: Any) -> Any:
+        """Create the provider's SDK client. The SDK is imported only when it's needed."""
+        options["timeout"] = self.timeout
+        if self.provider == "openai":
+            import openai
+
+            openai_class = openai.AsyncOpenAI if use_async else openai.OpenAI
+            return openai_class(**options, **self.openai_client_kwargs())
+        if self.provider == "anthropic":
+            import anthropic
+
+            anthropic_class = anthropic.AsyncAnthropic if use_async else anthropic.Anthropic
+            return anthropic_class(**options, **anthropic_client_kwargs())
+        raise ValueError(f"Unsupported LLM provider: {self.provider}")
+
+    def request_kwargs(
+        self, prompt: str, system: str | None, temperature: float, max_tokens: int
+    ) -> dict[str, Any]:
+        """Arguments for the provider's create or stream call."""
+        messages = [{"role": "user", "content": prompt}]
+        kwargs: dict[str, Any] = {"model": self.model, "max_tokens": max_tokens}
+        if self.provider == "openai":
+            if system:
+                messages.insert(0, {"role": "system", "content": system})
+            kwargs["temperature"] = temperature
+        elif system:
+            kwargs["system"] = system
+        return {**kwargs, "messages": messages}
+
+    def _call(self, use_async: bool, *request: Any) -> Callable[[], Any]:
+        """The provider call to make, with the SDK's own retries off in favour of ours."""
+        client = self.sdk_client(use_async=use_async, max_retries=0)
+        api = client.chat.completions if self.provider == "openai" else client.messages
+        return partial(api.create, **self.request_kwargs(*request))
+
+    def _read(self, response: Any, started: float) -> str:
+        """Record the call's usage for this request and return the response text."""
+        openai_style = self.provider == "openai"
+        names = (
+            ("prompt_tokens", "completion_tokens")
+            if openai_style
+            else ("input_tokens", "output_tokens")
+        )
+        usage = getattr(response, "usage", None)
+        tracker = request_usage.get()
+        if tracker is not None:
+            prompt_tokens, completion_tokens = (getattr(usage, name, 0) for name in names)
+            tracker.add_call(prompt_tokens, completion_tokens, time.perf_counter() - started)
+        if openai_style:
+            return response.choices[0].message.content or ""
+        return response.content[0].text if response.content else ""
+
     def complete(
         self,
         prompt: str,
@@ -163,26 +166,13 @@ class LLMClient:
         temperature: float = 0.0,
         max_tokens: int = 1024,
     ) -> str:
-        """Generate a completion for ``prompt``, optionally with a system prompt.
+        """Return the model's reply to ``prompt`` (an empty string if there is none).
 
-        Args:
-            prompt: The user message content.
-            system: Optional system prompt.
-            temperature: Sampling temperature.
-            max_tokens: Maximum tokens in the response.
-
-        Returns:
-            The model's text response (empty string if none).
-
-        Raises:
-            ImportError: If the required provider SDK is not installed.
-            ValueError: If ``provider`` is not supported.
+        ``temperature`` applies to OpenAI-compatible models only.
         """
-        if self.provider == "openai":
-            return self._call_openai(prompt, system, temperature, max_tokens)
-        elif self.provider == "anthropic":
-            return self._call_anthropic(prompt, system, max_tokens)
-        raise ValueError(f"Unsupported LLM provider: {self.provider}")
+        call = self._call(False, prompt, system, temperature, max_tokens)
+        started = time.perf_counter()
+        return self._read(retry_with_backoff(call), started)
 
     async def complete_async(
         self,
@@ -191,119 +181,7 @@ class LLMClient:
         temperature: float = 0.0,
         max_tokens: int = 1024,
     ) -> str:
-        """Generate a completion for ``prompt`` asynchronously, optionally with a system prompt.
-
-        Args:
-            prompt: The user message content.
-            system: Optional system prompt.
-            temperature: Sampling temperature.
-            max_tokens: Maximum tokens in the response.
-
-        Returns:
-            The model's text response (empty string if none).
-
-        Raises:
-            ImportError: If the required provider SDK is not installed.
-            ValueError: If ``provider`` is not supported.
-        """
-        if self.provider == "openai":
-            return await self._call_openai_async(prompt, system, temperature, max_tokens)
-        elif self.provider == "anthropic":
-            return await self._call_anthropic_async(prompt, system, max_tokens)
-        raise ValueError(f"Unsupported LLM provider: {self.provider}")
-
-    # ------------------------------------------------------------------
-    # Providers
-    # ------------------------------------------------------------------
-
-    def _call_openai(
-        self, prompt: str, system: str | None, temperature: float, max_tokens: int
-    ) -> str:
-        try:
-            from openai import OpenAI
-        except ImportError:
-            raise ImportError("openai package required. Install with: pip install openai") from None
-
-        client = OpenAI(timeout=self.timeout, max_retries=0, **self.openai_client_kwargs())
-        messages = _openai_messages(prompt, system)
-
-        def _api_call():
-            return client.chat.completions.create(
-                model=self.model, messages=messages, temperature=temperature, max_tokens=max_tokens
-            )
-
-        start_time = time.perf_counter()
-        response = retry_with_backoff(_api_call)
-        prompt_tokens, completion_tokens = _openai_usage(response)
-        _record_usage(prompt_tokens, completion_tokens, time.perf_counter() - start_time)
-
-        return response.choices[0].message.content or ""
-
-    def _call_anthropic(self, prompt: str, system: str | None, max_tokens: int) -> str:
-        try:
-            import anthropic
-        except ImportError:
-            raise ImportError(
-                "anthropic package required. Install with: pip install anthropic"
-            ) from None
-
-        client = anthropic.Anthropic(
-            timeout=self.timeout, max_retries=0, **anthropic_client_kwargs()
-        )
-        create_kwargs = _anthropic_create_kwargs(self.model, prompt, system, max_tokens)
-
-        def _api_call():
-            return client.messages.create(**create_kwargs)
-
-        start_time = time.perf_counter()
-        response = retry_with_backoff(_api_call)
-        prompt_tokens, completion_tokens = _anthropic_usage(response)
-        _record_usage(prompt_tokens, completion_tokens, time.perf_counter() - start_time)
-
-        return response.content[0].text if response.content else ""
-
-    async def _call_openai_async(
-        self, prompt: str, system: str | None, temperature: float, max_tokens: int
-    ) -> str:
-        try:
-            from openai import AsyncOpenAI
-        except ImportError:
-            raise ImportError("openai package required. Install with: pip install openai") from None
-
-        client = AsyncOpenAI(timeout=self.timeout, max_retries=0, **self.openai_client_kwargs())
-        messages = _openai_messages(prompt, system)
-
-        async def _api_call():
-            return await client.chat.completions.create(
-                model=self.model, messages=messages, temperature=temperature, max_tokens=max_tokens
-            )
-
-        start_time = time.perf_counter()
-        response = await async_retry_with_backoff(_api_call)
-        prompt_tokens, completion_tokens = _openai_usage(response)
-        _record_usage(prompt_tokens, completion_tokens, time.perf_counter() - start_time)
-
-        return response.choices[0].message.content or ""
-
-    async def _call_anthropic_async(self, prompt: str, system: str | None, max_tokens: int) -> str:
-        try:
-            import anthropic
-        except ImportError:
-            raise ImportError(
-                "anthropic package required. Install with: pip install anthropic"
-            ) from None
-
-        client = anthropic.AsyncAnthropic(
-            timeout=self.timeout, max_retries=0, **anthropic_client_kwargs()
-        )
-        create_kwargs = _anthropic_create_kwargs(self.model, prompt, system, max_tokens)
-
-        async def _api_call():
-            return await client.messages.create(**create_kwargs)
-
-        start_time = time.perf_counter()
-        response = await async_retry_with_backoff(_api_call)
-        prompt_tokens, completion_tokens = _anthropic_usage(response)
-        _record_usage(prompt_tokens, completion_tokens, time.perf_counter() - start_time)
-
-        return response.content[0].text if response.content else ""
+        """``complete`` without blocking the event loop."""
+        call = self._call(True, prompt, system, temperature, max_tokens)
+        started = time.perf_counter()
+        return self._read(await async_retry_with_backoff(call), started)

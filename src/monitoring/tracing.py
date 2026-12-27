@@ -48,16 +48,18 @@ class OTelSpan:
         elif key == "metadata":
             self.span.set_attributes(_json_attribute("rag.metadata", value))
 
-    def update(self, **kwargs: Any) -> None:
-        for key, value in kwargs.items():
-            self[key] = value
-
     def record_exception(self, exc: BaseException) -> None:
         from opentelemetry.trace import Status, StatusCode
 
         self.span.record_exception(exc)
         self.span.set_attribute("error.type", type(exc).__name__)
         self.span.set_status(Status(StatusCode.ERROR, str(exc)[:1024]))
+
+
+class _TraceState(threading.local):
+    def __init__(self) -> None:
+        self.trace_id = ""
+        self.active_spans: list[Any] = []
 
 
 class Tracer:
@@ -73,31 +75,18 @@ class Tracer:
     def __init__(self, enabled: bool = True) -> None:
         self.enabled = enabled
         self._otel_tracer: Any = None
-        self._otel_provider: Any = None
         self._pricing = PricingConfig(settings.pricing_file)
-        self._local = threading.local()
+        self._local = _TraceState()
         if enabled:
             self._init_otel()
 
     @property
     def _trace_id(self) -> str:
-        if not hasattr(self._local, "trace_id"):
-            self._local.trace_id = ""
         return self._local.trace_id
-
-    @_trace_id.setter
-    def _trace_id(self, val: str) -> None:
-        self._local.trace_id = val
 
     @property
     def _active_spans(self) -> list[Any]:
-        if not hasattr(self._local, "active_spans"):
-            self._local.active_spans = []
         return self._local.active_spans
-
-    @_active_spans.setter
-    def _active_spans(self, val: list[Any]) -> None:
-        self._local.active_spans = val
 
     def _init_otel(self) -> None:
         try:
@@ -106,10 +95,10 @@ class Tracer:
             from opentelemetry.sdk.trace import TracerProvider
             from opentelemetry.sdk.trace.export import BatchSpanProcessor
 
-            self._otel_provider = TracerProvider(
+            provider = TracerProvider(
                 resource=Resource.create({SERVICE_NAME: settings.otel_service_name})
             )
-            self._otel_provider.add_span_processor(
+            provider.add_span_processor(
                 BatchSpanProcessor(
                     OTLPSpanExporter(
                         endpoint=f"{settings.otel_exporter_otlp_endpoint.rstrip('/')}/v1/traces",
@@ -117,7 +106,7 @@ class Tracer:
                     )
                 )
             )
-            self._otel_tracer = self._otel_provider.get_tracer(settings.otel_service_name)
+            self._otel_tracer = provider.get_tracer(settings.otel_service_name)
             logger.info(
                 "OTel tracing initialised: endpoint=%s", settings.otel_exporter_otlp_endpoint
             )
@@ -125,10 +114,18 @@ class Tracer:
             logger.warning("OTel tracing unavailable; keeping local trace context: %s", exc)
 
     def get_trace_id(self) -> str:
-        if self._trace_id:
-            return self._trace_id
-        self._trace_id = str(uuid.uuid4())
-        return self._trace_id
+        self._local.trace_id = self._local.trace_id or str(uuid.uuid4())
+        return self._local.trace_id
+
+    @contextmanager
+    def _active(self, span: Any) -> Generator[Any, None, None]:
+        self._active_spans.append(span)
+        try:
+            yield span
+        finally:
+            self._active_spans.pop()
+            if not self._active_spans:
+                self._local.trace_id = ""
 
     @contextmanager
     def trace_step(
@@ -137,37 +134,24 @@ class Tracer:
         input: dict[str, Any] | None = None,
         metadata: dict[str, Any] | None = None,
     ) -> Generator[Any, None, None]:
-        if not self.enabled or self._otel_tracer is None:
-            span: dict[str, Any] = {
-                "name": name,
-                "input": input or {},
-                "output": {},
-                "metadata": metadata or {},
-            }
-            self._active_spans.append(span)
-            try:
+        input, metadata = input or {}, metadata or {}
+        if self._otel_tracer is None:
+            span = {"name": name, "input": input, "output": {}, "metadata": metadata}
+            with self._active(span):
                 yield span
-            finally:
-                self._active_spans.pop()
-                if not self._active_spans:
-                    self._trace_id = ""
             return
 
         # start_as_current_span supplies parent/child context automatically, so Tempo
         # receives one trace per query with nested pipeline-step spans.
         with self._otel_tracer.start_as_current_span(name) as raw_span:
-            current = OTelSpan(raw_span, name, input or {}, metadata or {})
-            self._active_spans.append(current)
-            self.get_trace_id()
-            try:
-                yield current
-            except Exception as exc:
-                current.record_exception(exc)
-                raise
-            finally:
-                self._active_spans.pop()
-                if not self._active_spans:
-                    self._trace_id = ""
+            current = OTelSpan(raw_span, name, input, metadata)
+            with self._active(current):
+                self.get_trace_id()
+                try:
+                    yield current
+                except Exception as exc:
+                    current.record_exception(exc)
+                    raise
 
     def capture_generation(
         self,
@@ -180,10 +164,10 @@ class Tracer:
         prompt_tokens: int,
         completion_tokens: int,
         total_tokens: int,
+        cost: float,
     ) -> None:
-        if not self.enabled or self._otel_tracer is None:
+        if self._otel_tracer is None:
             return
-        cost = self._pricing.get_cost(provider, model, prompt_tokens, completion_tokens)
         with self._otel_tracer.start_as_current_span(
             f"{getattr(span, 'name', 'generate')}.llm_call"
         ) as generation:

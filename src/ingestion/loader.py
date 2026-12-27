@@ -98,18 +98,8 @@ class DocumentLoader:
 
     def load(self, source: Path | str) -> list[Document]:
         """Load a single file or all supported files from a directory."""
-        source_path = Path(source).resolve()
-        if not source_path.exists():
-            raise FileNotFoundError(f"Source does not exist: {source_path}")
-
-        if source_path.is_file():
-            return [self._load_file(source_path)]
-        return self._load_directory(source_path)
-
-    def _load_directory(self, directory: Path) -> list[Document]:
-        """Load all supported files from a directory."""
-        docs = list(self.iter_docs(directory))
-        logger.info("Loaded %d documents from %s", len(docs), directory)
+        docs = list(self.iter_docs(source))
+        logger.info("Loaded %d documents from %s", len(docs), source)
         return docs
 
     def _load_file(self, file_path: Path) -> Document:
@@ -186,15 +176,11 @@ class DocumentLoader:
         suitable for large directories where loading everything into memory
         upfront would be expensive.
         """
-        source_path = Path(source).resolve()
-        if not source_path.exists():
-            raise FileNotFoundError(f"Source does not exist: {source_path}")
-
-        if source_path.is_file():
-            yield self._load_file(source_path)
+        files = self.list_files(source)
+        if Path(source).is_file():  # a file asked for by name must load, so errors propagate
+            yield self._load_file(files[0])
             return
-
-        for file_path in self.list_files(source_path):
+        for file_path in files:
             try:
                 yield self._load_file(file_path)
             except Exception:

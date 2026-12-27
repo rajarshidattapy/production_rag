@@ -6,6 +6,7 @@ import asyncio
 import logging
 import time
 from collections.abc import Callable, Coroutine
+from itertools import count
 from typing import Any, TypeVar
 
 logger = logging.getLogger(__name__)
@@ -29,80 +30,55 @@ _RETRYABLE_CLIENT_STATUSES = {408, 409, 429}
 
 
 def _is_permanent(exc: Exception) -> bool:
-    """A 4xx answer from an API (bad request, bad key, unknown model): retrying just waits.
+    """A programming error, or a 4xx answer from an API (bad request, bad key, unknown model).
 
-    Covers the OpenAI and Anthropic SDK errors, which carry ``status_code``.
+    The OpenAI and Anthropic SDK errors carry ``status_code``.
     """
     status = getattr(exc, "status_code", None)
-    return (
+    return isinstance(exc, _NEVER_RETRY) or (
         isinstance(status, int) and 400 <= status < 500 and status not in _RETRYABLE_CLIENT_STATUSES
     )
 
 
-def retry_with_backoff(
-    fn: Callable[[], T],
-    retries: int = 3,
-    backoff_in_seconds: float = 1.0,
-) -> T:
-    """Execute ``fn`` with exponential backoff on transient failures.
+def _delay_or_raise(exc: Exception, attempt: int, retries: int, base: float) -> float:
+    """Seconds to wait before trying again. Raises ``exc`` when that can't help."""
+    if _is_permanent(exc):
+        raise exc
+    if attempt == retries:
+        logger.error("Failed after %d retries: %s", retries, exc)
+        raise exc
+    delay = base * (2**attempt)
+    logger.warning(
+        "Transient error (attempt %d/%d): %s. Retrying in %.1fs...",
+        attempt + 1,
+        retries,
+        exc,
+        delay,
+    )
+    return delay
 
-    Re-raises immediately (without retrying) for ``ValueError``, ``TypeError``,
-    ``ImportError``, ``FileNotFoundError``, and similar programming errors that
-    are not transient. Retries up to ``retries`` times for everything else,
-    sleeping ``backoff_in_seconds * 2**attempt`` between attempts.
+
+def retry_with_backoff(fn: Callable[[], T], retries: int = 3, backoff_in_seconds: float = 1.0) -> T:
+    """Execute ``fn``, retrying transient failures up to ``retries`` times.
+
+    Sleeps ``backoff_in_seconds * 2**attempt`` between attempts. Errors that retrying can't
+    fix (see ``_is_permanent``) are raised immediately.
     """
-    x = 0
-    while True:
+    for attempt in count():
         try:
             return fn()
-        except _NEVER_RETRY:
-            raise
-        except Exception as e:
-            if _is_permanent(e):
-                raise
-            if x == retries:
-                logger.error("Failed after %d retries: %s", retries, e)
-                raise
-            sleep = backoff_in_seconds * (2**x)
-            logger.warning(
-                "Transient error (attempt %d/%d): %s. Retrying in %.1fs...",
-                x + 1,
-                retries,
-                e,
-                sleep,
-            )
-            time.sleep(sleep)
-            x += 1
+        except Exception as exc:
+            time.sleep(_delay_or_raise(exc, attempt, retries, backoff_in_seconds))
+    raise AssertionError("unreachable")
 
 
 async def async_retry_with_backoff(
-    fn: Callable[[], Coroutine[Any, Any, T]],
-    retries: int = 3,
-    backoff_in_seconds: float = 1.0,
+    fn: Callable[[], Coroutine[Any, Any, T]], retries: int = 3, backoff_in_seconds: float = 1.0
 ) -> T:
-    """Execute async ``fn`` with exponential backoff on transient failures.
-
-    Same retry semantics as ``retry_with_backoff`` but for coroutines.
-    """
-    x = 0
-    while True:
+    """``retry_with_backoff`` for coroutines."""
+    for attempt in count():
         try:
             return await fn()
-        except _NEVER_RETRY:
-            raise
-        except Exception as e:
-            if _is_permanent(e):
-                raise
-            if x == retries:
-                logger.error("Failed after %d retries: %s", retries, e)
-                raise
-            sleep = backoff_in_seconds * (2**x)
-            logger.warning(
-                "Transient error (attempt %d/%d): %s. Retrying in %.1fs...",
-                x + 1,
-                retries,
-                e,
-                sleep,
-            )
-            await asyncio.sleep(sleep)
-            x += 1
+        except Exception as exc:
+            await asyncio.sleep(_delay_or_raise(exc, attempt, retries, backoff_in_seconds))
+    raise AssertionError("unreachable")

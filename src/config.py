@@ -45,8 +45,6 @@ class Settings(BaseSettings):
     chroma_path: Path = Path("data/chroma_db")
     chroma_host: str | None = None
     chroma_port: int | None = None
-    golden_dataset_path: Path = Path("data/golden_dataset/dataset.jsonl")
-    eval_results_path: Path = Path("data/eval_results")
     postgres_dsn: str | None = Field(default=None, repr=False)
     vector_backend: VectorBackend = "chroma"
 
@@ -101,7 +99,6 @@ class Settings(BaseSettings):
 
     # ---------- Retrieval ----------
     top_k_retrieval: int = 20
-    top_k_rerank: int = 5
     top_k_final: int = 5
     # Upper bound for each Chroma add() call during ingestion. The effective
     # value is also capped by Chroma's own advertised maximum.

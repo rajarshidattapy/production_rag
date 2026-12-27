@@ -12,7 +12,7 @@ This is a deliberately small hand-written graph rather than a LangGraph
 dependency: there are five nodes and one routing function. ``route`` is a pure
 function over verification results so every transition is unit-testable, and
 retrieval, reranking, generation, and verification remain separate components
-reached through the ``RAGBackend`` protocol.
+reached through ``PipelineBackend``.
 """
 
 from __future__ import annotations
@@ -21,8 +21,9 @@ import asyncio
 import logging
 import time
 from collections.abc import Callable
+from dataclasses import dataclass, field
 from functools import partial
-from typing import Any, Protocol, TypeVar
+from typing import TYPE_CHECKING, Any, Literal, TypeVar
 
 from src.healing.adaptive_retrieval import AdaptiveRetrievalPolicy, fuse_ranked_lists
 from src.healing.metrics import HealingMetrics, healing_metrics
@@ -53,17 +54,14 @@ from src.prompt_catalog import (
 )
 from src.utils.page_query import strip_page_reference
 
+if TYPE_CHECKING:
+    from src.healing.integration import PipelineBackend
+
 logger = logging.getLogger(__name__)
 
 ABSTENTION_MESSAGE = "Unable to answer reliably from the available context."
 
 _RETRIEVAL_FAILURES = {FailureType.RETRIEVAL_FAILURE, FailureType.QUERY_FAILURE}
-_GENERATION_FAILURES = {
-    FailureType.GENERATION_FAILURE,
-    FailureType.CITATION_FAILURE,
-    FailureType.UNKNOWN_FAILURE,
-}
-
 _VERIFY_SPAN_FIELDS = {
     "passed",
     "failure_type",
@@ -77,78 +75,29 @@ _VERIFY_SPAN_FIELDS = {
 T = TypeVar("T")
 
 
-# ----------------------------------------------------------------------
-# Collaborator protocols
-# ----------------------------------------------------------------------
+class HealingObserver:
+    """Receives one span per healing step (e.g. ``retrieve_attempt_2``, ``query_rewrite``).
 
-
-class RAGBackend(Protocol):
-    """The existing pipeline components the healing loop drives."""
-
-    def retrieve(
-        self,
-        query: str,
-        *,
-        use_hybrid: bool,
-        k: int,
-        fetch_k: int,
-        alpha: float | None,
-        lang: str,
-        where: dict[str, Any] | None = None,
-    ) -> list[dict[str, Any]]: ...
-
-    def rerank(
-        self, query: str, contexts: list[dict[str, Any]], top_k: int
-    ) -> list[dict[str, Any]]: ...
-
-    def apply_context_budget(
-        self, contexts: list[dict[str, Any]], budget: int
-    ) -> list[dict[str, Any]]: ...
-
-    def generate(
-        self, query: str, contexts: list[dict[str, Any]], system_prompt: str | None
-    ) -> str: ...
-
-    def build_citations(self, contexts: list[dict[str, Any]]) -> list[Any]: ...
-
-    def corpus_is_empty(self, lang: str) -> bool: ...
-
-
-class HealingObserver(Protocol):
-    """Receives one span per healing step (e.g. ``retrieve_attempt_2``, ``query_rewrite``)."""
+    Does nothing by default.
+    """
 
     def on_step_start(
         self, name: str, input_data: dict[str, Any], metadata: dict[str, Any]
     ) -> None: ...
 
-    def on_step_end(
-        self,
-        name: str,
-        output: dict[str, Any],
-        elapsed: float,
-        metadata: dict[str, Any] | None = None,
-    ) -> None: ...
+    def on_step_end(self, name: str, output: dict[str, Any], elapsed: float) -> None: ...
 
     def on_step_error(self, name: str, exc: Exception) -> None: ...
 
 
-class NullObserver:
-    def on_step_start(
-        self, name: str, input_data: dict[str, Any], metadata: dict[str, Any]
-    ) -> None:
-        pass
+@dataclass
+class _Run:
+    """What has happened so far in one healing query."""
 
-    def on_step_end(
-        self,
-        name: str,
-        output: dict[str, Any],
-        elapsed: float,
-        metadata: dict[str, Any] | None = None,
-    ) -> None:
-        pass
-
-    def on_step_error(self, name: str, exc: Exception) -> None:
-        pass
+    started: float
+    history: list[AttemptRecord] = field(default_factory=list)
+    rewrites: list[str] = field(default_factory=list)
+    failures: list[FailureType] = field(default_factory=list)
 
 
 # ----------------------------------------------------------------------
@@ -201,7 +150,7 @@ class HealingEngine:
 
     def __init__(
         self,
-        backend: RAGBackend,
+        backend: PipelineBackend,
         verifier: Verifier,
         rewriter: QueryRewriter,
         policy: AdaptiveRetrievalPolicy,
@@ -222,7 +171,7 @@ class HealingEngine:
         self.top_k_retrieval = top_k_retrieval
         self.context_budget = context_budget
         self.metrics = metrics or healing_metrics
-        self.observer: HealingObserver = observer or NullObserver()
+        self.observer = observer or HealingObserver()
         self.abstention_message = abstention_message
 
     # -- instrumentation helper ------------------------------------------------
@@ -319,7 +268,7 @@ class HealingEngine:
         use_reranker: bool = False,
         where: dict[str, Any] | None = None,
     ) -> HealingResult:
-        started = time.monotonic()
+        run = _Run(started=time.monotonic())
         # The word "page" is a location, not a term the passages should contain.
         analyzed = question if where is None else strip_page_reference(question)
         analysis: QueryAnalysis = self._step(
@@ -338,9 +287,6 @@ class HealingEngine:
             where=where,
         )
 
-        history: list[AttemptRecord] = []
-        rewrites: list[str] = []
-        failures: list[FailureType] = []
         retrieval_retries = 0
         system_prompt: str | None = None
         last_action: RepairAction | None = None
@@ -386,7 +332,7 @@ class HealingEngine:
                 ),
                 lambda v: v.model_dump(include=_VERIFY_SPAN_FIELDS),
             )
-            history.append(
+            run.history.append(
                 AttemptRecord(
                     attempt=attempt,
                     action=action,
@@ -399,26 +345,18 @@ class HealingEngine:
             next_action = route(verification, attempt, self.max_attempts, last_action, last_failure)
 
             if next_action == RepairAction.ACCEPT:
-                outcome = "passed" if attempt == 1 else "recovered"
-                return self._finish(
-                    outcome,
-                    answer,
-                    gen_contexts,
-                    history,
-                    rewrites,
-                    failures,
-                    verification,
-                    started,
-                )
+                outcome: Literal["passed", "recovered"] = "passed" if attempt == 1 else "recovered"
+                # Citations are built from the passages the generator actually saw,
+                # so [n] in the answer maps to citations[n-1].
+                citations = self.backend.build_citations(gen_contexts)
+                return self._finish(run, outcome, answer, gen_contexts, citations)
 
             failure = verification.failure_type or FailureType.UNKNOWN_FAILURE
-            failures.append(failure)
+            run.failures.append(failure)
             self.metrics.record_failure(failure.value)
 
             if next_action == RepairAction.ABSTAIN:
-                return self._abstain(
-                    abstention_reason(failure), history, rewrites, failures, started
-                )
+                return self._abstain(run, abstention_reason(failure))
 
             if (
                 failure == FailureType.RETRIEVAL_FAILURE
@@ -426,39 +364,38 @@ class HealingEngine:
             ):
                 # No rewrite can find text on a page that has none, or in an empty index.
                 if plan.where is not None:
-                    return self._abstain("no_text_on_page", history, rewrites, failures, started)
+                    return self._abstain(run, "no_text_on_page")
                 if self.backend.corpus_is_empty(lang):
-                    return self._abstain(
-                        "empty_knowledge_base", history, rewrites, failures, started
-                    )
+                    return self._abstain(run, "empty_knowledge_base")
 
             attempt += 1
             feedback = self._feedback(verification)
 
             if next_action == RepairAction.REWRITE_AND_RETRIEVE:
+                previous = [question, *run.rewrites]
                 new_query, strategy = self._step(
                     "query_rewrite",
                     {
                         "attempt": attempt,
-                        "previous": [question, *rewrites],
+                        "previous": previous,
                         "failure": failure.value,
                     },
                     partial(
                         self.rewriter.rewrite,
                         analysis,
-                        previous_queries=[question, *rewrites],
+                        previous_queries=previous,
                         missing_terms=verification.retrieval.missing_terms,
                         diagnosis=verification.reason,
-                        rewrite_index=len(rewrites),
+                        rewrite_index=len(run.rewrites),
                     ),
                     lambda r: {"rewritten_query": r[0], "strategy": r[1]},
                 )
-                rewrites.append(new_query)
+                run.rewrites.append(new_query)
                 retrieval_retries += 1
                 self.metrics.record_query_rewrite()
                 self.metrics.record_retrieval_retry()
                 plan = self.policy.retrieval_retry_plan(
-                    plan, failure, question, rewrites, retrieval_retries
+                    plan, failure, question, run.rewrites, retrieval_retries
                 )
                 plan = plan.model_copy(update={"strategy": f"{plan.strategy}[{strategy}]"})
                 contexts = self._retrieve(question, plan, lang, attempt)
@@ -507,65 +444,35 @@ class HealingEngine:
 
     def _finish(
         self,
-        outcome: str,
+        run: _Run,
+        status: Literal["passed", "recovered", "abstained"],
         answer: str,
         contexts: list[dict[str, Any]],
-        history: list[AttemptRecord],
-        rewrites: list[str],
-        failures: list[FailureType],
-        verification: VerificationResult,
-        started: float,
+        citations: list[Any],
+        reason: str | None = None,
     ) -> HealingResult:
-        latency = time.monotonic() - started
-        self.metrics.record_outcome(outcome, len(history), latency)
-        info = HealingInfo(
-            status="passed" if outcome == "passed" else "recovered",
-            attempts=len(history),
-            recovered=outcome == "recovered",
-            failure_types=failures,
-            query_rewrites=rewrites,
-            final_faithfulness=verification.faithfulness,
-            final_relevance=verification.relevance,
-            citation_valid=verification.citation_valid,
-        )
+        latency = time.monotonic() - run.started
+        self.metrics.record_outcome(status, len(run.history), latency)
+        last = run.history[-1].verification
         return HealingResult(
             answer=answer,
-            # Citations are built from the passages the generator actually saw,
-            # so [n] in the answer maps to citations[n-1].
-            citations=self.backend.build_citations(contexts),
+            citations=citations,
             contexts=contexts,
-            info=info,
-            history=history,
+            info=HealingInfo(
+                status=status,
+                attempts=len(run.history),
+                recovered=status == "recovered",
+                reason=reason,
+                failure_types=run.failures,
+                query_rewrites=run.rewrites,
+                final_faithfulness=last.faithfulness,
+                final_relevance=last.relevance,
+                citation_valid=last.citation_valid,
+            ),
+            history=run.history,
             latency_seconds=round(latency, 4),
         )
 
-    def _abstain(
-        self,
-        reason: str,
-        history: list[AttemptRecord],
-        rewrites: list[str],
-        failures: list[FailureType],
-        started: float,
-    ) -> HealingResult:
-        latency = time.monotonic() - started
-        self.metrics.record_outcome("abstained", len(history), latency)
-        last = history[-1].verification if history else None
-        logger.info("Healing abstained after %d attempt(s): %s", len(history), reason)
-        return HealingResult(
-            answer=self.abstention_message,
-            citations=[],
-            contexts=[],
-            info=HealingInfo(
-                status="abstained",
-                attempts=len(history),
-                recovered=False,
-                reason=reason,
-                failure_types=failures,
-                query_rewrites=rewrites,
-                final_faithfulness=last.faithfulness if last else None,
-                final_relevance=last.relevance if last else None,
-                citation_valid=last.citation_valid if last else None,
-            ),
-            history=history,
-            latency_seconds=round(latency, 4),
-        )
+    def _abstain(self, run: _Run, reason: str) -> HealingResult:
+        logger.info("Healing abstained after %d attempt(s): %s", len(run.history), reason)
+        return self._finish(run, "abstained", self.abstention_message, [], [], reason)

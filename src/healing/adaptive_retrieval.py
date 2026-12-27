@@ -97,36 +97,27 @@ class AdaptiveRetrievalPolicy:
         use_hybrid = prev.use_hybrid or self.escalate_hybrid
         use_reranker = prev.use_reranker or self.rerank_on_retry
 
-        if retry_index <= 1:
-            if failure == FailureType.QUERY_FAILURE:
-                alpha = min(0.9, self.base_alpha + 0.25)
-                strategy = "rewrite+dense_bias"
-            else:
-                alpha = max(0.2, self.base_alpha - 0.25)
-                strategy = "rewrite+lexical_bias"
-            return RetrievalPlan(
-                queries=[rewrites[-1]],
-                fetch_k=fetch_k,
-                final_k=final_k,
-                use_hybrid=use_hybrid,
-                use_reranker=use_reranker,
-                alpha=alpha if use_hybrid else None,
-                context_budget=prev.context_budget,
-                strategy=strategy,
-                where=prev.where,
-            )
-
-        # Broader: fuse original + all rewrites, bigger budget, balanced alpha.
-        queries = [original_question, *dict.fromkeys(rewrites)]
+        budget = prev.context_budget
+        if retry_index > 1:
+            # Broader: fuse original + all rewrites, bigger budget, balanced alpha.
+            queries = [original_question, *dict.fromkeys(rewrites)]
+            alpha, strategy = self.base_alpha, "multi_query+broad"
+            budget = self._grow_budget(budget)
+        elif failure == FailureType.QUERY_FAILURE:
+            queries = [rewrites[-1]]
+            alpha, strategy = min(0.9, self.base_alpha + 0.25), "rewrite+dense_bias"
+        else:
+            queries = [rewrites[-1]]
+            alpha, strategy = max(0.2, self.base_alpha - 0.25), "rewrite+lexical_bias"
         return RetrievalPlan(
             queries=queries,
             fetch_k=fetch_k,
             final_k=final_k,
             use_hybrid=use_hybrid,
             use_reranker=use_reranker,
-            alpha=self.base_alpha if use_hybrid else None,
-            context_budget=self._grow_budget(prev.context_budget),
-            strategy="multi_query+broad",
+            alpha=alpha if use_hybrid else None,
+            context_budget=budget,
+            strategy=strategy,
             where=prev.where,
         )
 

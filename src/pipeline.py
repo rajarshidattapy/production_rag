@@ -2,14 +2,16 @@
 
 from __future__ import annotations
 
+import asyncio
 import contextvars
-import gettext
 import hashlib
 import logging
 import re
+import threading
 import time
 from collections import Counter
-from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping
+from collections.abc import AsyncGenerator, Awaitable, Callable, Iterator, Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, TypeVar
@@ -32,6 +34,7 @@ from src.ingestion.metadata import (
     validate_chunks,
 )
 from src.retrieval.vector_store import VectorStore
+from src.utils.i18n import _, default_locale
 from src.utils.page_query import page_filter
 
 logger = logging.getLogger(__name__)
@@ -56,11 +59,27 @@ retrieval_unrestricted_only: contextvars.ContextVar[bool] = contextvars.ContextV
 )
 
 
+@contextmanager
+def reading_as(owners: tuple[str, ...] | None) -> Iterator[None]:
+    """Let this block read only ``owners``' documents. ``None`` leaves the scope as it is."""
+    if owners is None:
+        yield
+        return
+    token = retrieval_owners.set(owners)
+    try:
+        yield
+    finally:
+        retrieval_owners.reset(token)
+
+
 # Browser uploads are saved as "<32 hex chars>_<original name>".
 _UPLOAD_PREFIX_RE = re.compile(r"^[0-9a-f]{32}_")
 
 
 DEFAULT_COLLECTION = "default"
+NO_CONTEXT_MESSAGE = (
+    "I could not find any relevant information in the knowledge base to answer your question."
+)
 
 
 def _folder_rule(path: Path, data_dir: Path, rules: Mapping[str, T]) -> T | None:
@@ -167,27 +186,6 @@ def _detect_language(text: str) -> str:
     return lang if lang in _SUPPORTED_LANGUAGES else "en"
 
 
-def _setup_translation(lang: str) -> contextvars.Token | None:
-    """Install a gettext translation for ``lang`` if none is already active.
-
-    Returns a context-var Token for cleanup (or None if the caller need not reset).
-    """
-    from src.utils.i18n import _current_translation, get_translation
-
-    if isinstance(get_translation(), gettext.GNUTranslations):
-        return None
-    try:
-        translation = gettext.translation(
-            domain="messages",
-            localedir=str(Path(__file__).parent / "translator"),
-            languages=[lang],
-            fallback=True,
-        )
-        return _current_translation.set(translation)
-    except Exception:
-        return None
-
-
 class RAGPipeline:
     """End-to-end RAG pipeline: ingest documents, retrieve context, generate answers.
 
@@ -214,8 +212,6 @@ class RAGPipeline:
         # Dictionary of vector stores and hybrid retrievers, mapped by language
         self._vector_stores: dict[str, VectorStore] = {}
         self._hybrid_retrievers: dict[str, HybridRetriever] = {}
-        import threading
-
         self._lock = threading.RLock()
 
         # Generation
@@ -280,8 +276,7 @@ class RAGPipeline:
         """Construct and retrieve the vector store for a specific language."""
         with self._lock:
             if lang not in self._vector_stores:
-                collection_name = f"rag_docs_{lang}"
-                self._vector_stores[lang] = self._open_store(collection_name)
+                self._vector_stores[lang] = self._open_store(f"rag_docs_{lang}")
             return self._vector_stores[lang]
 
     # ------------------------------------------------------------------
@@ -438,7 +433,7 @@ class RAGPipeline:
             cleaned = [clean(page) for page in document.pages]
             document.pages = [text for text, _ in cleaned]
             document.content = "\n\n".join(document.pages)
-            for _, counts in cleaned:
+            for _text, counts in cleaned:
                 found.update(counts)
         else:
             document.content, found = clean(document.content)
@@ -680,56 +675,28 @@ class RAGPipeline:
         use_reranker: bool = False,
         self_heal: bool | None = None,
     ) -> tuple[str, list[Citation]]:
-        """Answer a question using the RAG pipeline.
+        """Answer a question, returning the answer and its citations.
 
-        Args:
-            question: The user's query string.
-            top_k: Number of final context chunks (default: from config).
-            use_hybrid: Enable BM25 + vector hybrid search (Phase 2).
-            use_reranker: Enable cross-encoder re-ranking (Phase 2).
-            self_heal: Run the verify/repair loop (Phase 4). ``None`` uses
-                ``config.self_healing_enabled``. Use ``query_with_healing`` to
-                also get the healing metadata.
-
-        Returns:
-            Tuple of (answer_text, list_of_citations).
+        ``top_k`` is the number of context chunks. ``use_hybrid`` adds BM25 to vector search
+        and ``use_reranker`` adds the cross-encoder. ``self_heal`` runs the verify/repair
+        loop. The last and ``top_k`` default to the configuration. Use
+        ``query_with_healing`` to also get the healing metadata.
 
         Raises:
             ValueError: If the question is empty or exceeds the maximum length.
         """
         if self._healing_requested(self_heal):
-            result = self.query_with_healing(
-                question, top_k=top_k, use_hybrid=use_hybrid, use_reranker=use_reranker
-            )
+            result = self.query_with_healing(question, top_k, use_hybrid, use_reranker)
             return result.answer, result.citations
 
-        from src.utils.i18n import _, _current_translation
-
         lang = _detect_language(question)
-        token = _setup_translation(lang)
-
-        try:
+        with default_locale(lang):
             question = self._validate_question(question)
-            contexts, _k = self._retrieve_for_query(question, top_k, use_hybrid, use_reranker, lang)
-
+            contexts = self._retrieve_for_query(question, top_k, use_hybrid, use_reranker, lang)
             if not contexts:
-                logger.warning("No relevant context found for query: %s", question)
-                return (
-                    _(
-                        "I could not find any relevant information in the knowledge base to answer your question."
-                    ),
-                    [],
-                )
-
-            contexts_for_generation = self._apply_context_budget(contexts)
-            answer = self.generator.generate(question, contexts_for_generation)
-            citations = self.citation_formatter.build_citations(contexts)
-
-            logger.info("Answered query in %d context chunks", len(contexts))
-            return answer, citations
-        finally:
-            if token is not None:
-                _current_translation.reset(token)
+                return self._no_context_answer(question)
+            answer = self.generator.generate(question, self._apply_context_budget(contexts))
+            return answer, self.citation_formatter.build_citations(contexts)
 
     async def query_async(
         self,
@@ -739,59 +706,28 @@ class RAGPipeline:
         use_reranker: bool = False,
         self_heal: bool | None = None,
     ) -> tuple[str, list[Citation]]:
-        """Answer a question using the RAG pipeline asynchronously.
-
-        Args:
-            question: The user's query string.
-            top_k: Number of final context chunks (default: from config).
-            use_hybrid: Enable BM25 + vector hybrid search (Phase 2).
-            use_reranker: Enable cross-encoder re-ranking (Phase 2).
-            self_heal: Run the verify/repair loop (Phase 4). ``None`` uses
-                ``config.self_healing_enabled``.
-
-        Returns:
-            Tuple of (answer_text, list_of_citations).
-
-        Raises:
-            ValueError: If the question is empty or exceeds the maximum length.
-        """
+        """``query`` without blocking the event loop."""
         if self._healing_requested(self_heal):
-            result = await self.query_with_healing_async(
-                question, top_k=top_k, use_hybrid=use_hybrid, use_reranker=use_reranker
-            )
+            result = await self.query_with_healing_async(question, top_k, use_hybrid, use_reranker)
             return result.answer, result.citations
 
-        import asyncio
-
-        from src.utils.i18n import _, _current_translation
-
         lang = _detect_language(question)
-        token = _setup_translation(lang)
-
-        try:
+        with default_locale(lang):
             question = self._validate_question(question)
-            contexts, _k = await asyncio.to_thread(
+            contexts = await asyncio.to_thread(
                 self._retrieve_for_query, question, top_k, use_hybrid, use_reranker, lang
             )
-
             if not contexts:
-                logger.warning("No relevant context found for query: %s", question)
-                return (
-                    _(
-                        "I could not find any relevant information in the knowledge base to answer your question."
-                    ),
-                    [],
-                )
+                return self._no_context_answer(question)
+            answer = await self.generator.generate_async(
+                question, self._apply_context_budget(contexts)
+            )
+            return answer, self.citation_formatter.build_citations(contexts)
 
-            contexts_for_generation = self._apply_context_budget(contexts)
-            answer = await self.generator.generate_async(question, contexts_for_generation)
-            citations = self.citation_formatter.build_citations(contexts)
-
-            logger.info("Answered query in %d context chunks (async)", len(contexts))
-            return answer, citations
-        finally:
-            if token is not None:
-                _current_translation.reset(token)
+    @staticmethod
+    def _no_context_answer(question: str) -> tuple[str, list[Citation]]:
+        logger.warning("No relevant context found for query: %s", question)
+        return _(NO_CONTEXT_MESSAGE), []
 
     # ------------------------------------------------------------------
     # Self-healing query (Phase 4)
@@ -801,8 +737,6 @@ class RAGPipeline:
         return self.config.self_healing_enabled if self_heal is None else self_heal
 
     def _validate_question(self, question: str) -> str:
-        from src.utils.i18n import _
-
         question = question.strip()
         if not question:
             raise ValueError(_("Question must not be empty."))
@@ -822,7 +756,7 @@ class RAGPipeline:
         use_hybrid: bool,
         use_reranker: bool,
         lang: str,
-    ) -> tuple[list[dict[str, Any]], int]:
+    ) -> list[dict[str, Any]]:
         """Scope, retrieve, and (if asked) rerank contexts for one query.
 
         Shared by the sync and async query paths and by ``stream_answer``. Blocking, so
@@ -834,7 +768,7 @@ class RAGPipeline:
         )
         if use_reranker and contexts:
             contexts = self._apply_reranker(question, contexts, top_k=k)
-        return contexts, k
+        return contexts
 
     def _get_healing_engine(self) -> HealingEngine:
         with self._lock:
@@ -849,9 +783,9 @@ class RAGPipeline:
         with self._lock:
             self._healing_observer = observer
             if self._healing_engine is not None:
-                from src.healing.state_machine import NullObserver
+                from src.healing.state_machine import HealingObserver
 
-                self._healing_engine.observer = observer or NullObserver()
+                self._healing_engine.observer = observer or HealingObserver()
 
     def query_with_healing(
         self,
@@ -862,18 +796,14 @@ class RAGPipeline:
     ) -> HealingResult:
         """Answer with the verify → diagnose → repair → re-verify loop, abstaining if it can't.
 
-        Returns:
-            A ``HealingResult`` with the answer, citations, healing metadata
-            (``.info``) and a per-attempt audit trail (``.history``).
+        The result has the answer, citations, healing metadata (``.info``), and a per-attempt
+        audit trail (``.history``).
 
         Raises:
             ValueError: If the question is empty or exceeds the maximum length.
         """
-        from src.utils.i18n import _, _current_translation
-
         lang = _detect_language(question)
-        token = _setup_translation(lang)
-        try:
+        with default_locale(lang):
             question = self._validate_question(question)
             k, where = self._page_scope(question, top_k)
             result = self._get_healing_engine().run(
@@ -892,9 +822,6 @@ class RAGPipeline:
                 result.info.attempts,
             )
             return result
-        finally:
-            if token is not None:
-                _current_translation.reset(token)
 
     async def query_with_healing_async(
         self,
@@ -903,15 +830,9 @@ class RAGPipeline:
         use_hybrid: bool = False,
         use_reranker: bool = False,
     ) -> HealingResult:
-        """Async wrapper around ``query_with_healing`` (runs the loop in a worker thread)."""
-        import asyncio
-
+        """``query_with_healing`` in a worker thread."""
         return await asyncio.to_thread(
-            self.query_with_healing,
-            question,
-            top_k=top_k,
-            use_hybrid=use_hybrid,
-            use_reranker=use_reranker,
+            self.query_with_healing, question, top_k, use_hybrid, use_reranker
         )
 
     async def stream_answer(
@@ -928,20 +849,14 @@ class RAGPipeline:
         chunk, then ``("citations", citations)``. ``run_blocking`` runs the blocking
         retrieval and reranking steps; it defaults to ``asyncio.to_thread``.
         """
-        import asyncio
-
         run = run_blocking or asyncio.to_thread
         lang = _detect_language(question)
-        contexts, _k = await run(
+        contexts = await run(
             self._retrieve_for_query, question, top_k, use_hybrid, use_reranker, lang
         )
         if not contexts:
             yield ("contexts", [])
-            yield (
-                "token",
-                "I could not find any relevant information in the knowledge "
-                "base to answer your question.",
-            )
+            yield ("token", NO_CONTEXT_MESSAGE)
             yield ("citations", [])
             return
 
@@ -1095,27 +1010,16 @@ class RAGPipeline:
             remaining = budget - used
             if remaining <= 0:
                 break
-            if len(doc) > remaining:
-                ctx = {**ctx, "document": doc[:remaining]}
-                result.append(ctx)
-                break
-            result.append(ctx)
+            result.append(ctx if len(doc) <= remaining else {**ctx, "document": doc[:remaining]})
             used += len(doc)
 
         return result
 
     def _apply_reranker(
-        self,
-        query: str,
-        contexts: list[dict[str, Any]],
-        top_k: int = 5,
+        self, query: str, contexts: list[dict[str, Any]], top_k: int = 5
     ) -> list[dict[str, Any]]:
         """Re-rank retrieved contexts using cross-encoder."""
-        return self._get_reranker().rerank(
-            query,
-            contexts,
-            top_k=top_k,
-        )
+        return self._get_reranker().rerank(query, contexts, top_k=top_k)
 
     # ------------------------------------------------------------------
     # Lazy-loaded components (Phase 2)
@@ -1126,13 +1030,12 @@ class RAGPipeline:
             if lang not in self._hybrid_retrievers:
                 from src.retrieval.hybrid import HybridRetriever
 
-                self._hybrid_retrievers[lang] = HybridRetriever(
+                retriever = self._hybrid_retrievers[lang] = HybridRetriever(
                     vector_store=self._get_vector_store(lang),
                     alpha=self.config.hybrid_alpha,
                     rrf_k=self.config.rrf_k,
                     max_index_mb=self.config.bm25_max_index_mb,
                 )
-                retriever = self._hybrid_retrievers[lang]
                 # Reuse the persisted BM25 corpus when present; rebuild only if missing/unloadable.
                 if not retriever._load_index():
                     retriever.build_index()
@@ -1143,9 +1046,7 @@ class RAGPipeline:
             if self._reranker is None:
                 from src.retrieval.reranker import CrossEncoderReranker
 
-                self._reranker = CrossEncoderReranker(
-                    model_name=self.config.reranker_model,
-                )
+                self._reranker = CrossEncoderReranker(model_name=self.config.reranker_model)
             return self._reranker
 
     # ------------------------------------------------------------------
@@ -1162,14 +1063,9 @@ class RAGPipeline:
 
     def reset(self) -> None:
         """Clear the vector store and all cached components."""
-        # Reset default vector store
-        self.vector_store.delete_collection()
-
-        # Reset all other initialized language vector stores
-        for lang, vs in list(self._vector_stores.items()):
-            if lang != "en":
-                vs.delete_collection()
-
+        self._get_vector_store("en")  # always cleared, even if nothing opened it yet
+        for store in list(self._vector_stores.values()):  # another thread may open one
+            store.delete_collection()
         self._get_parent_store().delete_collection()
 
         self._vector_stores.clear()

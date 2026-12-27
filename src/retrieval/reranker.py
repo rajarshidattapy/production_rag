@@ -22,33 +22,23 @@ class CrossEncoderReranker:
         self._model = None
         self._load_lock = threading.Lock()
 
-    def _lazy_load(self) -> None:
+    def _lazy_load(self) -> Any:
         """Load the cross-encoder model on first use, once even under concurrent requests."""
-        if self._model is not None:
-            return
         with self._load_lock:
-            self._load()
-
-    def _load(self) -> None:
-        if self._model is None:
-            try:
-                import torch
+            if self._model is None:
+                try:
+                    import torch
+                    from sentence_transformers import CrossEncoder
+                except ImportError as exc:
+                    raise ImportError(
+                        "sentence-transformers is required for re-ranking. "
+                        "Install with: pip install sentence-transformers"
+                    ) from exc
 
                 torch.set_num_threads(1)
-                logger.info("Constraining PyTorch to 1 CPU thread.")
-            except ImportError:
-                pass
-
-            try:
-                from sentence_transformers import CrossEncoder
-
-                logger.info("Loading cross-encoder model: %s", self.model_name)
+                logger.info("Loading cross-encoder model %s on 1 CPU thread", self.model_name)
                 self._model = CrossEncoder(self.model_name)
-            except ImportError:
-                raise ImportError(
-                    "sentence-transformers is required for re-ranking. "
-                    "Install with: pip install sentence-transformers"
-                ) from None
+            return self._model
 
     def rerank(
         self,
@@ -69,24 +59,11 @@ class CrossEncoderReranker:
         if not results:
             return []
 
-        self._lazy_load()
-        if self._model is None:
-            raise RuntimeError(f"Cross-encoder model '{self.model_name}' failed to load")
-
-        # Prepare query-document pairs
-        pairs = [(query, r["document"]) for r in results]
-
-        # Score all pairs
-        scores = self._model.predict(pairs)
-        if hasattr(scores, "tolist"):
-            scores = scores.tolist()
-
-        # Augment results with cross-encoder scores
-        for i, score in enumerate(scores):
-            results[i]["rerank_score"] = round(float(score), 4)
-
-        # Sort by cross-encoder score descending
-        reranked = sorted(results, key=lambda r: r.get("rerank_score", 0.0), reverse=True)
+        model = self._lazy_load()
+        scores = model.predict([(query, r["document"]) for r in results])
+        for result, score in zip(results, scores, strict=True):
+            result["rerank_score"] = round(float(score), 4)
+        reranked = sorted(results, key=lambda r: r["rerank_score"], reverse=True)
 
         logger.debug(
             "Re-ranked %d results. Top score: %.4f, bottom score: %.4f",

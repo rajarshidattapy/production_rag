@@ -17,7 +17,7 @@ from src.evaluation.metrics import (
     ContextRecallScorer,
     FaithfulnessScorer,
 )
-from src.pipeline import RAGPipeline, retrieval_owners
+from src.pipeline import RAGPipeline, reading_as
 
 logger = logging.getLogger(__name__)
 
@@ -114,19 +114,14 @@ class EvaluationRunner:
             logger.warning("No evaluation examples found. Load the dataset first.")
             return []
 
+        def evaluate(example: EvalExample) -> EvalResult:
+            return self._evaluate_single(example, use_hybrid, use_reranker, self_heal)
+
         if self.max_workers > 1 and len(examples) > 1:
             with ThreadPoolExecutor(max_workers=self.max_workers) as pool:
-                results = list(
-                    pool.map(
-                        lambda ex: self._evaluate_single(ex, use_hybrid, use_reranker, self_heal),
-                        examples,
-                    )
-                )
+                results = list(pool.map(evaluate, examples))
         else:
-            results = [
-                self._evaluate_single(example, use_hybrid, use_reranker, self_heal)
-                for example in examples
-            ]
+            results = [evaluate(example) for example in examples]
 
         # Save results
         self._save_results(results)
@@ -155,63 +150,42 @@ class EvaluationRunner:
         """Evaluate a single example."""
         # Only pass self_heal when set so pipelines/wrappers without it still work.
         extra = {} if self_heal is None else {"self_heal": self_heal}
-        owner_token = retrieval_owners.set(self.owners) if self.owners is not None else None
-        try:
+        with reading_as(self.owners):
             answer, citations = self.pipeline.query(
-                example.question,
-                use_hybrid=use_hybrid,
-                use_reranker=use_reranker,
-                **extra,
+                example.question, use_hybrid=use_hybrid, use_reranker=use_reranker, **extra
             )
-        finally:
-            if owner_token is not None:
-                retrieval_owners.reset(owner_token)
 
         # Build contexts from citations for faithfulness scoring
         contexts = [{"document": c.text, "metadata": {"source": c.source}} for c in citations]
 
-        # Score faithfulness
-        score_result = self.scorer.score(answer, contexts)
-        faithfulness_score = score_result.get("faithfulness_score", 0.0)
-        is_faithful = score_result.get("faithful", False)
-        unsupported = score_result.get("unsupported_claims", [])
-
-        # Score answer relevance
-        relevance_result = self.relevance_scorer.score(example.question, answer)
-        answer_relevance_score = relevance_result.get("relevance_score", 0.0)
-        is_relevant = relevance_result.get("relevant", False)
-
-        # Score context precision (are retrieved chunks relevant, ranked well?)
-        precision_result = self.context_precision_scorer.score(example.question, contexts)
-        context_precision_score = precision_result.get("context_precision_score", 0.0)
-
-        # Score context recall (does retrieval cover the reference answer?)
-        recall_result = self.context_recall_scorer.score(example.reference_answer, contexts)
-        context_recall_score = recall_result.get("context_recall_score", 0.0)
-
-        correctness = None
+        faithfulness = self.scorer.score(answer, contexts)
+        relevance = self.relevance_scorer.score(example.question, answer)
+        precision = self.context_precision_scorer.score(example.question, contexts)
+        recall = self.context_recall_scorer.score(example.reference_answer, contexts)
+        correctness_score = correctness_reason = None
         if self.correctness_scorer is not None:
-            correctness = self.correctness_scorer.score(
+            correctness_score, correctness_reason = self.correctness_scorer.score(
                 example.question, answer, example.reference_answer
             )
 
+        faithfulness_score = faithfulness.get("faithfulness_score", 0.0)
         return EvalResult(
             example_id=example.id,
             question=example.question,
             generated_answer=answer,
             reference_answer=example.reference_answer,
             faithfulness_score=faithfulness_score,
-            is_faithful=is_faithful,
-            unsupported_claims=unsupported,
-            answer_relevance_score=answer_relevance_score,
-            is_relevant=is_relevant,
-            context_precision_score=context_precision_score,
-            context_recall_score=context_recall_score,
+            is_faithful=faithfulness.get("faithful", False),
+            unsupported_claims=faithfulness.get("unsupported_claims", []),
+            answer_relevance_score=relevance.get("relevance_score", 0.0),
+            is_relevant=relevance.get("relevant", False),
+            context_precision_score=precision.get("context_precision_score", 0.0),
+            context_recall_score=recall.get("context_recall_score", 0.0),
             contexts_used=len(citations),
             contexts=contexts,
             passed=faithfulness_score >= self.faithfulness_threshold,
-            correctness_score=correctness[0] if correctness is not None else None,
-            correctness_reason=correctness[1] if correctness is not None else None,
+            correctness_score=correctness_score,
+            correctness_reason=correctness_reason,
         )
 
     # ------------------------------------------------------------------
@@ -244,41 +218,34 @@ class EvaluationRunner:
         if not results:
             return {"count": 0}
 
-        faith_scores = [r.faithfulness_score for r in results]
-        rel_scores = [r.answer_relevance_score for r in results]
-        precision_scores = [r.context_precision_score for r in results]
-        recall_scores = [r.context_recall_score for r in results]
-        passed = sum(1 for r in results if r.passed)
-        faithful = sum(1 for r in results if r.is_faithful)
-        relevant = sum(1 for r in results if r.is_relevant)
+        def mean(values: list[float], digits: int = 4) -> float:
+            return round(sum(values) / len(values), digits)
 
+        faith_scores = [r.faithfulness_score for r in results]
+        passed = sum(1 for r in results if r.passed)
         summary = {
             "count": len(results),
             "passed": passed,
             "failed": len(results) - passed,
-            "avg_faithfulness": round(sum(faith_scores) / len(faith_scores), 4),
+            "avg_faithfulness": mean(faith_scores),
             "min_faithfulness": round(min(faith_scores), 4),
             "max_faithfulness": round(max(faith_scores), 4),
             "pass_rate": round(passed / len(results), 4),
-            "faithful_count": faithful,
-            "avg_answer_relevance": round(sum(rel_scores) / len(rel_scores), 4),
-            "relevant_count": relevant,
-            "avg_context_precision": round(sum(precision_scores) / len(precision_scores), 4),
-            "avg_context_recall": round(sum(recall_scores) / len(recall_scores), 4),
-            "avg_contexts_used": round(sum(r.contexts_used for r in results) / len(results), 1),
+            "faithful_count": sum(1 for r in results if r.is_faithful),
+            "avg_answer_relevance": mean([r.answer_relevance_score for r in results]),
+            "relevant_count": sum(1 for r in results if r.is_relevant),
+            "avg_context_precision": mean([r.context_precision_score for r in results]),
+            "avg_context_recall": mean([r.context_recall_score for r in results]),
+            "avg_contexts_used": mean([r.contexts_used for r in results], digits=1),
         }
-        correctness_scores = [
-            r.correctness_score for r in results if r.correctness_score is not None
-        ]
-        if correctness_scores:
-            summary["avg_correctness"] = round(sum(correctness_scores) / len(correctness_scores), 4)
+        correctness = [r.correctness_score for r in results if r.correctness_score is not None]
+        if correctness:
+            summary["avg_correctness"] = mean(correctness)
         return summary
 
     def _check_threshold(self, results: list[EvalResult]) -> bool:
         """Check if aggregate scores meet the quality threshold."""
-        summary = self.summarize(results)
-        avg = summary["avg_faithfulness"]
-        return avg >= self.faithfulness_threshold
+        return self.summarize(results)["avg_faithfulness"] >= self.faithfulness_threshold
 
     def print_report(self, results: list[EvalResult]) -> None:
         """Print a human-readable evaluation report to stdout."""
@@ -330,5 +297,3 @@ class EvaluationRunner:
 
 class EvaluationFailed(Exception):
     """Raised when evaluation scores fall below the configured threshold."""
-
-    pass

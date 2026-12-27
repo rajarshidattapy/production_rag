@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import AsyncIterator
 from typing import Any, Literal
 
-from src.generation.llm_client import LLMClient, anthropic_client_kwargs
+from src.generation.llm_client import LLMClient
 from src.prompt_catalog import CONDENSE_SYSTEM, DEFAULT_SYSTEM, resolve_builtin
 from src.utils.i18n import _
 
@@ -74,123 +75,43 @@ class Generator:
         self.max_tokens = max_tokens
         self._client = LLMClient(provider=provider, model=model)
 
+    def _request(
+        self, query: str, contexts: list[dict[str, Any]], system_prompt: str | None
+    ) -> dict[str, Any]:
+        """Arguments for the LLM client. ``system_prompt`` overrides the default prompt."""
+        return {
+            "prompt": query,
+            "system": self._build_system_prompt(contexts, system_prompt),
+            "temperature": self.temperature,
+            "max_tokens": self.max_tokens,
+        }
+
     def generate(
-        self,
-        query: str,
-        contexts: list[dict[str, Any]],
-        system_prompt: str | None = None,
+        self, query: str, contexts: list[dict[str, Any]], system_prompt: str | None = None
     ) -> str:
-        """Generate an answer from query + retrieved contexts.
-
-        Args:
-            query: The user's question.
-            contexts: Retrieved chunks (each must have "document" key).
-            system_prompt: Optional override for the default system prompt.
-
-        Returns:
-            Generated answer string (with source citations).
-        """
-        return self._client.complete(
-            prompt=query,
-            system=self._build_system_prompt(contexts, system_prompt),
-            temperature=self.temperature,
-            max_tokens=self.max_tokens,
-        )
+        """Generate an answer, with source citations, from the query and retrieved contexts."""
+        return self._client.complete(**self._request(query, contexts, system_prompt))
 
     async def generate_async(
-        self,
-        query: str,
-        contexts: list[dict[str, Any]],
-        system_prompt: str | None = None,
+        self, query: str, contexts: list[dict[str, Any]], system_prompt: str | None = None
     ) -> str:
-        """Generate an answer asynchronously from query + retrieved contexts.
-
-        Args:
-            query: The user's question.
-            contexts: Retrieved chunks (each must have "document" key).
-            system_prompt: Optional override for the default system prompt.
-
-        Returns:
-            Generated answer string (with source citations).
-        """
-        return await self._client.complete_async(
-            prompt=query,
-            system=self._build_system_prompt(contexts, system_prompt),
-            temperature=self.temperature,
-            max_tokens=self.max_tokens,
-        )
+        """``generate`` without blocking the event loop."""
+        return await self._client.complete_async(**self._request(query, contexts, system_prompt))
 
     async def generate_stream(
-        self,
-        query: str,
-        contexts: list[dict[str, Any]],
-        system_prompt: str | None = None,
-    ):
-        """Stream answer tokens using the provider's streaming API.
-
-        Yields string chunks as they arrive from the LLM. The caller is
-        responsible for assembling the full answer from yielded chunks.
-
-        Args:
-            query: The user's question.
-            contexts: Retrieved chunks (each must have "document" key).
-            system_prompt: Optional override for the default system prompt.
-
-        Yields:
-            str: Token / text chunks from the LLM stream.
-        """
-        system = self._build_system_prompt(contexts, system_prompt)
-
+        self, query: str, contexts: list[dict[str, Any]], system_prompt: str | None = None
+    ) -> AsyncIterator[str]:
+        """Yield the answer's text chunks as they arrive from the provider."""
+        request = self._client.request_kwargs(**self._request(query, contexts, system_prompt))
+        client = self._client.sdk_client(use_async=True)
         if self.provider == "openai":
-            async for chunk in self._stream_openai(query, system):
-                yield chunk
-        elif self.provider == "anthropic":
-            async for chunk in self._stream_anthropic(query, system):
-                yield chunk
+            async for event in await client.chat.completions.create(**request, stream=True):
+                if event.choices and event.choices[0].delta.content:
+                    yield event.choices[0].delta.content
         else:
-            raise ValueError(f"Streaming not supported for provider: {self.provider}")
-
-    async def _stream_openai(self, prompt: str, system: str):
-        """Stream tokens from OpenAI chat completions API."""
-        try:
-            from openai import AsyncOpenAI
-        except ImportError:
-            raise ImportError("openai package required. Install with: pip install openai") from None
-
-        client = AsyncOpenAI(timeout=self._client.timeout, **self._client.openai_client_kwargs())
-        messages: list[Any] = [
-            {"role": "system", "content": system},
-            {"role": "user", "content": prompt},
-        ]
-        stream = await client.chat.completions.create(
-            model=self.model,
-            messages=messages,
-            temperature=self.temperature,
-            max_tokens=self.max_tokens,
-            stream=True,
-        )
-        async for event in stream:
-            if event.choices and event.choices[0].delta.content:
-                yield event.choices[0].delta.content
-
-    async def _stream_anthropic(self, prompt: str, system: str):
-        """Stream tokens from Anthropic Messages API."""
-        try:
-            import anthropic
-        except ImportError:
-            raise ImportError(
-                "anthropic package required. Install with: pip install anthropic"
-            ) from None
-
-        client = anthropic.AsyncAnthropic(timeout=self._client.timeout, **anthropic_client_kwargs())
-        async with client.messages.stream(
-            model=self.model,
-            max_tokens=self.max_tokens,
-            system=system,
-            messages=[{"role": "user", "content": prompt}],
-        ) as stream:
-            async for text in stream.text_stream:
-                yield text
+            async with client.messages.stream(**request) as stream:
+                async for text in stream.text_stream:
+                    yield text
 
     async def condense_question(self, question: str, history: list[dict[str, Any]]) -> str:
         """Rewrite a follow-up such as "what about page 3?" so it stands on its own."""

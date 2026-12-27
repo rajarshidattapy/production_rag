@@ -55,6 +55,8 @@ COPY --from=model-cache /model-cache /app/.cache
 COPY src ./src
 COPY scripts ./scripts
 COPY setup.py index.html ./
+# Read by `scripts.evaluate --create-sample-dataset`
+COPY data/golden_dataset/dataset.jsonl ./data/golden_dataset/
 
 # Apply Debian security updates and install runtime libraries. Package installation
 # happens in the deps stage, so remove pip and its bootstrap bundle from runtime.

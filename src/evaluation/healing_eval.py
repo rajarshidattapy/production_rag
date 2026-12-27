@@ -42,7 +42,7 @@ from src.evaluation.dataset import EvalExample, GoldenDataset
 from src.evaluation.metrics import AnswerRelevanceScorer, FaithfulnessScorer
 from src.healing.types import FailureType
 from src.healing.verifier import check_citations, is_refusal
-from src.pipeline import retrieval_owners
+from src.pipeline import reading_as
 
 logger = logging.getLogger(__name__)
 
@@ -133,12 +133,8 @@ class HealingEvaluator:
         return float(faith), float(rel)
 
     def _evaluate(self, ex: EvalExample, use_hybrid: bool, use_reranker: bool) -> HealingEvalRecord:
-        owner_token = retrieval_owners.set(self.owners) if self.owners is not None else None
-        try:
+        with reading_as(self.owners):
             return self._evaluate_in_scope(ex, use_hybrid, use_reranker)
-        finally:
-            if owner_token is not None:
-                retrieval_owners.reset(owner_token)
 
     def _evaluate_in_scope(
         self, ex: EvalExample, use_hybrid: bool, use_reranker: bool

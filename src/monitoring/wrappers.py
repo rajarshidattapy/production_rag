@@ -5,71 +5,47 @@ import contextvars
 import logging
 import threading
 import time
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from functools import partial
 from pathlib import Path
 from typing import Any
 
+from src.generation.generator import get_default_system_prompt
 from src.utils.usage import UsageTracker, request_usage
 
-from .extensions import (
-    BaseExtension,
-    OTelMetricsExtension,
-    OTelTracingExtension,
-)
+from .extensions import BaseExtension, OTelMetricsExtension, OTelTracingExtension
 from .tracing import Tracer
 
 logger = logging.getLogger(__name__)
 
-
-def _get_default_system_prompt() -> str:
-    try:
-        import importlib
-
-        generator_mod = importlib.import_module("src.generation.generator")
-        resolver = getattr(generator_mod, "get_default_system_prompt", None)
-        if resolver is not None:
-            return resolver()
-        return getattr(generator_mod, "DEFAULT_SYSTEM_PROMPT", "")
-    except ImportError:
-        return ""
+_NO_TOKENS = {"prompt": 0, "completion": 0, "total": 0}
 
 
 class _HookObserver:
     """Adapts the healing engine's observer protocol onto extension lifecycle hooks."""
 
-    def __init__(self, run_hook: Any) -> None:
-        self._run_hook = run_hook
-
-    def on_step_start(
-        self, name: str, input_data: dict[str, Any], metadata: dict[str, Any]
-    ) -> None:
-        self._run_hook("on_step_start", name, input_data, metadata)
-
-    def on_step_end(
-        self,
-        name: str,
-        output: dict[str, Any],
-        elapsed: float,
-        metadata: dict[str, Any] | None = None,
-    ) -> None:
-        self._run_hook("on_step_end", name, output, elapsed, metadata=metadata)
-
-    def on_step_error(self, name: str, exc: Exception) -> None:
-        self._run_hook("on_step_error", name, exc)
+    def __init__(self, run_hook: Callable[..., None]) -> None:
+        self.on_step_start = partial(run_hook, "on_step_start")
+        self.on_step_end = partial(run_hook, "on_step_end")
+        self.on_step_error = partial(run_hook, "on_step_error")
 
 
 def _count_tokens(text: str, model: str = "gpt-4") -> int:
     """Count tokens with tiktoken when available, else estimate from the length."""
     try:
-        import importlib
+        import tiktoken
 
-        tiktoken = importlib.import_module("tiktoken")
-        encoding = tiktoken.encoding_for_model(model)
-        return len(encoding.encode(text))
+        return len(tiktoken.encoding_for_model(model).encode(text))
     except Exception:
         return max(1, len(text) // 4)
+
+
+def _query_metadata(
+    top_k: int | None, use_hybrid: bool, use_reranker: bool, **extra: Any
+) -> dict[str, Any]:
+    return {"hybrid": use_hybrid, "reranker": use_reranker, "top_k": top_k, **extra}
 
 
 class MonitoredRAGPipeline:
@@ -93,47 +69,23 @@ class MonitoredRAGPipeline:
         self._pipeline = pipeline
         self.extensions = extensions or []
 
-        # Backward compatibility for direct tracer/metrics configurations
-        has_tracing = any(isinstance(e, OTelTracingExtension) for e in self.extensions)
-        has_metrics = any(isinstance(e, OTelMetricsExtension) for e in self.extensions)
-
-        if not has_tracing:
-            self._tracer = tracer or Tracer()
-            self.extensions.append(OTelTracingExtension(self._tracer))
-        else:
-            self._tracer = next(
-                e.tracer for e in self.extensions if isinstance(e, OTelTracingExtension)
-            )
-
-        if not has_metrics:
-            self._metrics = metrics
-            self.extensions.append(OTelMetricsExtension(self._metrics))
-        else:
-            self._metrics = next(
-                e.metrics for e in self.extensions if isinstance(e, OTelMetricsExtension)
-            )
-
-        # Initialize token/cost tracking at query level
-        self._last_query_tokens = {"prompt": 0, "completion": 0, "total": 0}
-        self._last_query_cost = 0.0
+        tracing = next((e for e in self.extensions if isinstance(e, OTelTracingExtension)), None)
+        if tracing is None:
+            tracing = OTelTracingExtension(tracer)
+            self.extensions.append(tracing)
+        self._tracer = tracing.tracer
+        if not any(isinstance(e, OTelMetricsExtension) for e in self.extensions):
+            self.extensions.append(OTelMetricsExtension(metrics))
 
         self._instrument_pipeline()
 
     @property
     def _last_query_tokens(self) -> dict[str, int]:
-        return getattr(self._usage_local, "tokens", {"prompt": 0, "completion": 0, "total": 0})
+        return getattr(self._usage_local, "tokens", _NO_TOKENS)
 
     @_last_query_tokens.setter
     def _last_query_tokens(self, value: dict[str, int]) -> None:
         self._usage_local.tokens = value
-
-    @property
-    def _last_query_cost(self) -> float:
-        return getattr(self._usage_local, "cost", 0.0)
-
-    @_last_query_cost.setter
-    def _last_query_cost(self, value: float) -> None:
-        self._usage_local.cost = value
 
     def __getattr__(self, name: str) -> Any:
         # The API reaches pipeline internals (stores, retrievers). Instrumented steps are
@@ -142,232 +94,172 @@ class MonitoredRAGPipeline:
             raise AttributeError(name)
         return getattr(self._pipeline, name)
 
-    def _run_hook(self, ext_method_name: str, *args: Any, **kwargs: Any) -> None:
+    def _run_hook(self, hook_name: str, *args: Any, **kwargs: Any) -> None:
         for ext in self.extensions:
-            hook = getattr(ext, ext_method_name, None)
-            if hook is not None:
-                try:
-                    hook(*args, **kwargs)
-                except ValueError:
-                    raise
-                except Exception as e:
-                    logger.warning(
-                        "Extension hook %s failed on %s: %s", ext_method_name, type(ext).__name__, e
-                    )
-
-    def _instrument_pipeline(self) -> None:
-        if not hasattr(self._pipeline, "generator"):
-            return
-
-        # 1. Wrap _retrieve
-        original_retrieve = self._pipeline._retrieve
-
-        def monitored_retrieve(
-            query: str,
-            use_hybrid: bool = False,
-            use_reranker: bool = False,
-            k: int = 5,
-            lang: str = "en",
-            fetch_k: int | None = None,
-            alpha: float | None = None,
-            where: dict[str, Any] | None = None,
-        ):
-            start_time = time.monotonic()
-            input_data = {
-                "query": query,
-                "use_hybrid": use_hybrid,
-                "use_reranker": use_reranker,
-                "k": k,
-                "lang": lang,
-            }
-            # Self-healing retries pass these overrides; forward them only when
-            # set so wrapped retrievers with the original signature still work.
-            overrides = {
-                name: value
-                for name, value in (("fetch_k", fetch_k), ("alpha", alpha), ("where", where))
-                if value is not None
-            }
-            input_data.update(overrides)
-
-            self._run_hook("on_step_start", "retrieve", input_data, {})
-
-            kwargs: dict[str, Any] = {
-                "use_hybrid": use_hybrid,
-                "use_reranker": use_reranker,
-                "k": k,
-                "lang": lang,
-                **overrides,
-            }
-
+            hook = getattr(ext, hook_name, None)
+            if hook is None:
+                continue
             try:
-                contexts = original_retrieve(query, **kwargs)
-            except Exception as exc:
-                self._run_hook("on_step_error", "retrieve", exc)
+                hook(*args, **kwargs)
+            except ValueError:  # a guardrail refusing the query or answer
                 raise
-
-            elapsed = time.monotonic() - start_time
-            chunk_ids = [ctx.get("id") for ctx in contexts]
-            retrieved_metadata = []
-            for ctx in contexts:
-                meta = ctx.get("metadata", {})
-                source = meta.get("source", meta.get("filename", "unknown"))
-                title = meta.get("title", meta.get("source", "unknown"))
-                retrieved_metadata.append(
-                    {
-                        "id": ctx.get("id"),
-                        "source": source,
-                        "title": title,
-                        "score": ctx.get("score"),
-                    }
+            except Exception as e:
+                logger.warning(
+                    "Extension hook %s failed on %s: %s", hook_name, type(ext).__name__, e
                 )
 
-            output_val = {"chunk_ids": chunk_ids, "chunks": retrieved_metadata}
+    @contextmanager
+    def _step(
+        self, name: str, input_data: dict[str, Any], annotate: bool = False
+    ) -> Iterator[dict[str, Any]]:
+        """Report a step's start, then its end or error. The caller fills in the output.
 
-            self._run_hook(
-                "on_step_end",
-                "retrieve",
-                output_val,
-                elapsed,
-                metadata={"chunk_ids": chunk_ids, "chunks": retrieved_metadata},
-            )
+        ``annotate`` also adds the output to the span's metadata.
+        """
+        self._run_hook("on_step_start", name, input_data, {})
+        start = time.monotonic()
+        output: dict[str, Any] = {}
+        try:
+            yield output
+        except Exception as exc:
+            self._run_hook("on_step_error", name, exc)
+            raise
+        metadata = {"metadata": output} if annotate else {}
+        self._run_hook("on_step_end", name, output, time.monotonic() - start, **metadata)
 
+    def _cost(self, prompt_tokens: int, completion_tokens: int) -> float:
+        generator = self._pipeline.generator
+        return self._tracer._pricing.get_cost(
+            generator.provider, generator.model, prompt_tokens, completion_tokens
+        )
+
+    def _instrument_pipeline(self) -> None:
+        pipeline = self._pipeline
+        if not hasattr(pipeline, "generator"):
+            return
+        original_retrieve = pipeline._retrieve
+        original_rerank = pipeline._apply_reranker
+        original_generate = pipeline.generator.generate
+
+        def monitored_retrieve(query: str, **options: Any):
+            # Self-healing retries pass overrides (fetch_k, alpha); record only those set.
+            defaults = {"use_hybrid": False, "use_reranker": False, "k": 5, "lang": "en"}
+            options = {**defaults, **{k: v for k, v in options.items() if v is not None}}
+            with self._step("retrieve", {"query": query, **options}, annotate=True) as output:
+                contexts = original_retrieve(query, **options)
+                output["chunk_ids"] = [ctx.get("id") for ctx in contexts]
+                output["chunks"] = []
+                for ctx in contexts:
+                    meta = ctx.get("metadata", {})
+                    output["chunks"].append(
+                        {
+                            "id": ctx.get("id"),
+                            "source": meta.get("source", meta.get("filename", "unknown")),
+                            "title": meta.get("title", meta.get("source", "unknown")),
+                            "score": ctx.get("score"),
+                        }
+                    )
             return contexts
 
-        self._pipeline._retrieve = monitored_retrieve
-
-        # 2. Wrap _apply_reranker
-        original_rerank = self._pipeline._apply_reranker
-
         def monitored_rerank(query: str, contexts: list[dict[str, Any]], top_k: int = 5):
-            start_time = time.monotonic()
             input_data = {"query": query, "contexts_count": len(contexts), "top_k": top_k}
-
-            self._run_hook("on_step_start", "rerank", input_data, {})
-
-            try:
+            with self._step("rerank", input_data, annotate=True) as output:
                 reranked = original_rerank(query, contexts, top_k=top_k)
-            except Exception as exc:
-                self._run_hook("on_step_error", "rerank", exc)
-                raise
-
-            elapsed = time.monotonic() - start_time
-            pre_scores = {ctx.get("id"): ctx.get("score") for ctx in contexts}
-            post_scores = {ctx.get("id"): ctx.get("score") for ctx in reranked}
-            selected_ids = [ctx.get("id") for ctx in reranked]
-
-            model_name = (
-                self._pipeline._reranker.model_name
-                if self._pipeline._reranker is not None
-                else "unknown"
-            )
-
-            output_metadata = {
-                "model": model_name,
-                "pre_scores": pre_scores,
-                "post_scores": post_scores,
-                "selected_ids": selected_ids,
-            }
-
-            self._run_hook(
-                "on_step_end", "rerank", output_metadata, elapsed, metadata=output_metadata
-            )
-
+                reranker = pipeline._reranker
+                output.update(
+                    model=reranker.model_name if reranker is not None else "unknown",
+                    pre_scores={ctx.get("id"): ctx.get("score") for ctx in contexts},
+                    post_scores={ctx.get("id"): ctx.get("score") for ctx in reranked},
+                    selected_ids=[ctx.get("id") for ctx in reranked],
+                )
             return reranked
-
-        self._pipeline._apply_reranker = monitored_rerank
-
-        # 3. Wrap generator.generate
-        original_generate = self._pipeline.generator.generate
 
         def monitored_generate(
             query: str, contexts: list[dict[str, Any]], system_prompt: str | None = None
         ) -> str:
-            start_time = time.monotonic()
-
-            DEFAULT_SYSTEM_PROMPT = _get_default_system_prompt()
-
-            formatted_context = self._pipeline.generator._format_context(contexts)
-            prompt_content = (system_prompt or DEFAULT_SYSTEM_PROMPT).format(
-                context=formatted_context
+            generator = pipeline.generator
+            prompt = (system_prompt or get_default_system_prompt()).format(
+                context=generator._format_context(contexts)
             )
-
             input_data = {"query": query, "contexts_count": len(contexts)}
-            self._run_hook("on_step_start", "generate", input_data, {})
-
-            # Reuse the request-scoped tracker LLMClient already fills (src/utils/usage.py)
-            # instead of separately patching the SDK clients. A fresh tracker, swapped in only
-            # for this call, isolates its usage; its totals are folded back into any outer
-            # tracker api.py set for the whole request, so the X-RAG-*-Tokens headers still see it.
-            outer_tracker = request_usage.get()
-            call_tracker = UsageTracker()
-            usage_token = request_usage.set(call_tracker)
-            try:
-                answer = original_generate(query, contexts, system_prompt=system_prompt)
-            except Exception as exc:
-                request_usage.reset(usage_token)
-                self._run_hook("on_step_error", "generate", exc)
-                raise
-            request_usage.reset(usage_token)
-            if outer_tracker is not None:
-                outer_tracker.add_call(
-                    call_tracker.prompt_tokens,
-                    call_tracker.completion_tokens,
-                    call_tracker.total_latency,
-                )
-            usage_dict = {
-                "prompt_tokens": call_tracker.prompt_tokens,
-                "completion_tokens": call_tracker.completion_tokens,
-                "total_tokens": call_tracker.total_tokens,
-            }
-
-            elapsed = time.monotonic() - start_time
-            provider = self._pipeline.generator.provider
-            model = self._pipeline.generator.model
-
-            cost = self._tracer._pricing.get_cost(
-                provider, model, usage_dict["prompt_tokens"], usage_dict["completion_tokens"]
-            )
-
-            self._last_query_tokens = {
-                "prompt": usage_dict["prompt_tokens"],
-                "completion": usage_dict["completion_tokens"],
-                "total": usage_dict["total_tokens"],
-            }
-            self._last_query_cost = cost
-
-            self._run_hook(
-                "on_generation_llm_call",
-                model=model,
-                provider=provider,
-                prompt=prompt_content,
-                query=query,
-                response=answer,
-                usage=usage_dict,
-                cost=cost,
-            )
-            self._run_hook("on_step_end", "generate", {"answer": answer}, elapsed)
-
+            with self._step("generate", input_data) as output:
+                # A tracker of its own isolates this call's usage, which LLMClient records.
+                # Its totals are added to the request's tracker, which feeds the
+                # X-RAG-*-Tokens headers.
+                outer_tracker = request_usage.get()
+                call = UsageTracker()
+                usage_token = request_usage.set(call)
+                try:
+                    answer = original_generate(query, contexts, system_prompt=system_prompt)
+                finally:
+                    request_usage.reset(usage_token)
+                if outer_tracker is not None:
+                    outer_tracker.add_call(
+                        call.prompt_tokens, call.completion_tokens, call.total_latency
+                    )
+                cost = self._cost(call.prompt_tokens, call.completion_tokens)
+                self._last_query_tokens = {
+                    "prompt": call.prompt_tokens,
+                    "completion": call.completion_tokens,
+                    "total": call.total_tokens,
+                }
+                self._usage_local.cost = cost
+                self._report_llm_call(prompt, query, answer, self._last_query_tokens, cost)
+                output["answer"] = answer
             return answer
 
-        self._pipeline.generator.generate = monitored_generate
+        pipeline._retrieve = monitored_retrieve
+        pipeline._apply_reranker = monitored_rerank
+        pipeline.generator.generate = monitored_generate
+        # Self-healing steps (retrieve_attempt_N, query_rewrite, verify_attempt_N, ...) go
+        # through the same hooks, so each attempt is its own span under the query trace.
+        pipeline.set_healing_observer(_HookObserver(self._run_hook))
 
-        # 4. Route self-healing steps (retrieve_attempt_N, query_rewrite,
-        #    verify_attempt_N, ...) through the same extension hooks so each
-        #    attempt shows up as its own span under the query trace.
-        self._pipeline.set_healing_observer(_HookObserver(self._run_hook))
+    def _report_llm_call(
+        self, prompt: str, query: str, answer: str, tokens: dict[str, int], cost: float
+    ) -> None:
+        generator = self._pipeline.generator
+        self._run_hook(
+            "on_generation_llm_call",
+            model=generator.model,
+            provider=generator.provider,
+            prompt=prompt,
+            query=query,
+            response=answer,
+            usage={f"{kind}_tokens": count for kind, count in tokens.items()},
+            cost=cost,
+        )
 
     def ingest(self, source: Path | str, **options: Any) -> int:
-        self._run_hook("on_step_start", "ingest", {"source": str(source)}, {})
+        with self._step("ingest", {"source": str(source)}) as output:
+            output["chunks_ingested"] = self._pipeline.ingest(source, **options)
+        return output["chunks_ingested"]
 
-        start_time = time.monotonic()
+    def _traced_query(
+        self,
+        question: str,
+        metadata: dict[str, Any],
+        run: Callable[[], Any],
+        parts: Callable[[Any], tuple[str, list[Any]]],
+    ) -> Any:
+        """Run a query inside a root span. ``parts`` picks its answer and citations."""
+        start = time.monotonic()
+        self._last_query_tokens = _NO_TOKENS
+        self._usage_local.cost = 0.0
+        self._run_hook("on_query_start", question, metadata)
         try:
-            res = self._pipeline.ingest(source, **options)
-            elapsed = time.monotonic() - start_time
-            self._run_hook("on_step_end", "ingest", {"chunks_ingested": res}, elapsed)
-            return res
+            result = run()
         except Exception as exc:
-            self._run_hook("on_step_error", "ingest", exc)
+            self._run_hook("on_query_error", exc)
             raise
+        self._run_hook(
+            "on_query_end",
+            *parts(result),
+            time.monotonic() - start,
+            self._last_query_tokens,
+            self._usage_local.cost,
+        )
+        return result
 
     def query(
         self,
@@ -377,50 +269,17 @@ class MonitoredRAGPipeline:
         use_reranker: bool = False,
         self_heal: bool | None = None,
     ) -> tuple[str, list[Any]]:
-        start = time.monotonic()
-        metadata = {
-            "hybrid": use_hybrid,
-            "reranker": use_reranker,
-            "top_k": top_k,
-        }
-        # Only forward self_heal when set, so wrapped pipelines that predate
-        # self-healing (or test doubles) keep receiving the original kwargs.
-        extra: dict[str, Any] = {}
-        if self_heal is not None:
-            extra["self_heal"] = self_heal
-            metadata["self_heal"] = self_heal
-
-        self._last_query_tokens = {"prompt": 0, "completion": 0, "total": 0}
-        self._last_query_cost = 0.0
-
-        # Run query start guardrails and hooks
-        self._run_hook("on_query_start", question, metadata)
-
-        try:
-            answer, citations = self._pipeline.query(
-                question,
-                top_k=top_k,
-                use_hybrid=use_hybrid,
-                use_reranker=use_reranker,
-                **extra,
-            )
-        except Exception as exc:
-            self._run_hook("on_query_error", exc)
-            raise
-
-        elapsed = time.monotonic() - start
-
-        # Run query completion hooks
-        self._run_hook(
-            "on_query_end",
-            answer,
-            citations,
-            elapsed,
-            self._last_query_tokens,
-            self._last_query_cost,
+        healing = {} if self_heal is None else {"self_heal": self_heal}
+        run = partial(
+            self._pipeline.query,
+            question,
+            top_k=top_k,
+            use_hybrid=use_hybrid,
+            use_reranker=use_reranker,
+            **healing,
         )
-
-        return answer, citations
+        metadata = _query_metadata(top_k, use_hybrid, use_reranker, **healing)
+        return self._traced_query(question, metadata, run, lambda result: result)
 
     def query_with_healing(
         self,
@@ -435,66 +294,22 @@ class MonitoredRAGPipeline:
         healing steps (``retrieve_attempt_1``, ``verify_attempt_1``,
         ``query_rewrite``, ``retrieve_attempt_2``, ...).
         """
-        start = time.monotonic()
-        metadata = {
-            "hybrid": use_hybrid,
-            "reranker": use_reranker,
-            "top_k": top_k,
-            "self_heal": True,
-        }
-        self._last_query_tokens = {"prompt": 0, "completion": 0, "total": 0}
-        self._last_query_cost = 0.0
-        self._run_hook("on_query_start", question, metadata)
-        try:
-            result = self._pipeline.query_with_healing(
-                question, top_k=top_k, use_hybrid=use_hybrid, use_reranker=use_reranker
-            )
-        except Exception as exc:
-            self._run_hook("on_query_error", exc)
-            raise
-        self._run_hook(
-            "on_query_end",
-            result.answer,
-            result.citations,
-            time.monotonic() - start,
-            self._last_query_tokens,
-            self._last_query_cost,
-        )
-        return result
-
-    async def query_async(
-        self,
-        question: str,
-        top_k: int | None = None,
-        use_hybrid: bool = False,
-        use_reranker: bool = False,
-        self_heal: bool | None = None,
-    ) -> tuple[str, list[Any]]:
-        """Traced query on a worker thread, so the whole trace nests on that one thread."""
-        return await asyncio.to_thread(
-            self.query,
-            question,
-            top_k=top_k,
-            use_hybrid=use_hybrid,
-            use_reranker=use_reranker,
-            self_heal=self_heal,
-        )
-
-    async def query_with_healing_async(
-        self,
-        question: str,
-        top_k: int | None = None,
-        use_hybrid: bool = False,
-        use_reranker: bool = False,
-    ) -> Any:
-        """Traced self-healing query on a worker thread."""
-        return await asyncio.to_thread(
-            self.query_with_healing,
+        run = partial(
+            self._pipeline.query_with_healing,
             question,
             top_k=top_k,
             use_hybrid=use_hybrid,
             use_reranker=use_reranker,
         )
+        metadata = _query_metadata(top_k, use_hybrid, use_reranker, self_heal=True)
+        return self._traced_query(question, metadata, run, lambda r: (r.answer, r.citations))
+
+    # On a worker thread, so the whole trace nests on that one thread.
+    async def query_async(self, *args: Any, **options: Any) -> tuple[str, list[Any]]:
+        return await asyncio.to_thread(self.query, *args, **options)
+
+    async def query_with_healing_async(self, *args: Any, **options: Any) -> Any:
+        return await asyncio.to_thread(self.query_with_healing, *args, **options)
 
     async def stream_answer(
         self,
@@ -516,23 +331,20 @@ class MonitoredRAGPipeline:
             context = contextvars.copy_context()
             return await loop.run_in_executor(executor, partial(context.run, fn, *args, **kwargs))
 
-        start = time.monotonic()
+        hook = partial(run_blocking, self._run_hook)
         generator = self._pipeline.generator
-        provider = generator.provider
-        model = generator.model
-        metadata = {
-            "hybrid": use_hybrid,
-            "reranker": use_reranker,
-            "top_k": top_k,
-            "streaming": True,
-        }
+        start = time.monotonic()
         contexts: list[Any] = []
         tokens: list[str] = []
-        first_token_at: float | None = None
+        awaiting_first_token = True
         generation_started = False
 
         try:
-            await run_blocking(self._run_hook, "on_query_start", question, metadata)
+            await hook(
+                "on_query_start",
+                question,
+                _query_metadata(top_k, use_hybrid, use_reranker, streaming=True),
+            )
             async for kind, value in self._pipeline.stream_answer(
                 question,
                 top_k=top_k,
@@ -542,82 +354,40 @@ class MonitoredRAGPipeline:
             ):
                 if kind == "contexts":
                     contexts = value
-                    await run_blocking(
-                        self._run_hook,
-                        "on_step_start",
-                        "generate",
-                        {"query": question, "contexts_count": len(contexts)},
-                        {},
-                    )
+                    input_data = {"query": question, "contexts_count": len(contexts)}
+                    await hook("on_step_start", "generate", input_data, {})
                     generation_started = True
                 elif kind == "token":
-                    if first_token_at is None and value:
-                        first_token_at = time.monotonic()
-                        await run_blocking(self._run_hook, "on_first_token", first_token_at - start)
+                    if awaiting_first_token and value:
+                        awaiting_first_token = False
+                        await hook("on_first_token", time.monotonic() - start)
                     tokens.append(value)
                 elif kind == "citations":
                     answer = "".join(tokens)
-                    prompt = _get_default_system_prompt().format(
+                    prompt = get_default_system_prompt().format(
                         context=generator._format_context(contexts)
                     )
-                    usage = {
-                        "prompt_tokens": _count_tokens(f"{prompt}\n{question}", model),
-                        "completion_tokens": _count_tokens(answer, model),
-                    }
-                    usage["total_tokens"] = usage["prompt_tokens"] + usage["completion_tokens"]
-                    cost = self._tracer._pricing.get_cost(
-                        provider, model, usage["prompt_tokens"], usage["completion_tokens"]
-                    )
+                    used = _count_tokens(f"{prompt}\n{question}", generator.model)
+                    made = _count_tokens(answer, generator.model)
+                    totals = {"prompt": used, "completion": made, "total": used + made}
+                    cost = self._cost(used, made)
                     await run_blocking(
-                        self._run_hook,
-                        "on_generation_llm_call",
-                        model=model,
-                        provider=provider,
-                        prompt=prompt,
-                        query=question,
-                        response=answer,
-                        usage=usage,
-                        cost=cost,
+                        self._report_llm_call, prompt, question, answer, totals, cost
                     )
-                    await run_blocking(
-                        self._run_hook,
-                        "on_step_end",
-                        "generate",
-                        {"answer": answer},
-                        time.monotonic() - start,
-                    )
+                    elapsed = time.monotonic() - start
+                    await hook("on_step_end", "generate", {"answer": answer}, elapsed)
                     generation_started = False
-                    await run_blocking(
-                        self._run_hook,
-                        "on_query_end",
-                        answer,
-                        value,
-                        time.monotonic() - start,
-                        {
-                            "prompt": usage["prompt_tokens"],
-                            "completion": usage["completion_tokens"],
-                            "total": usage["total_tokens"],
-                        },
-                        cost,
-                    )
+                    elapsed = time.monotonic() - start
+                    await hook("on_query_end", answer, value, elapsed, totals, cost)
                 yield (kind, value)
         except Exception as exc:
             if generation_started:
-                await run_blocking(self._run_hook, "on_step_error", "generate", exc)
-            await run_blocking(self._run_hook, "on_query_error", exc)
+                await hook("on_step_error", "generate", exc)
+            await hook("on_query_error", exc)
             raise
         finally:
             executor.shutdown(wait=False)
 
-    def stats(self) -> dict[str, Any]:
-        return self._pipeline.stats()
-
     def reset(self) -> None:
-        self._run_hook("on_step_start", "reset", {}, {})
-        start = time.monotonic()
-        try:
+        with self._step("reset", {}):
             self._pipeline.reset()
-            self._run_hook("on_step_end", "reset", {}, time.monotonic() - start)
-        except Exception as exc:
-            self._run_hook("on_step_error", "reset", exc)
-            raise
