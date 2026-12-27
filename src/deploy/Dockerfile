@@ -10,13 +10,17 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 WORKDIR /install
 
-COPY requirements.txt ./
-RUN pip install --no-cache-dir --prefix=/install/pkg -r requirements.txt
-RUN if [ "$INSTALL_SQL" = "true" ]; then \
-        apt-get update && apt-get install -y --no-install-recommends gcc libc6-dev libpq-dev \
-        && pip install --no-cache-dir --prefix=/install/pkg "sqlglot>=26,<28" "psycopg[c]>=3.2,<4" \
-        && rm -rf /var/lib/apt/lists/*; \
-    fi
+ARG INSTALL_CELERY=false
+COPY requirements.txt requirements-celery.txt ./
+RUN set -e; \
+    set -- -r requirements.txt; \
+    if [ "$INSTALL_CELERY" = "true" ]; then set -- "$@" -r requirements-celery.txt; fi; \
+    if [ "$INSTALL_SQL" = "true" ]; then \
+        apt-get update && apt-get install -y --no-install-recommends gcc libc6-dev libpq-dev; \
+        set -- "$@" "sqlglot>=26,<28" "psycopg[c]>=3.2,<4"; \
+        rm -rf /var/lib/apt/lists/*; \
+    fi; \
+    pip install --no-cache-dir --prefix=/install/pkg "$@"
 
 # ── Stage 2: model cache ────────────────────────────────────────────────────
 FROM docker.io/library/python:3.12-slim AS model-cache

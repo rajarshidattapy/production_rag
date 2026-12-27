@@ -29,6 +29,7 @@ setup(
         "confluent-kafka>=2.16.1,<3",
     ],
     extras_require={
+        "celery": ["celery[redis]>=5.6,<6"],
         "anthropic": ["anthropic>=0.30.0"],
         "deepeval": ["deepeval>=4.3.7,<4.4", "huggingface-hub<2"],
         "dev": ["pytest>=7.4.0", "pytest-cov>=4.1.0", "tqdm>=4.65.0", "rank-bm25>=0.2.2"],

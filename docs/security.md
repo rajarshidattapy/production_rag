@@ -22,6 +22,8 @@ Restrict Kafka topic publishing and group access to trusted service identities. 
 
 The service accepts one SELECT over schema-qualified allowlisted tables, rejects subqueries, CTEs and most functions, starts a read-only transaction with a five-second statement timeout, and returns at most 100 rows. These checks are defense in depth, not a sandbox for an untrusted database or a guarantee against expensive queries, side effects of privileged functions/operators, sensitive data exposure, or incorrect SQL. Audit records contain a SQL hash and row count, not SQL or result values; callers receive the generated SQL for review. There is no confidence scoring or approval workflow.
 
+Keep the optional Celery Redis broker private. Provide `RAG_CELERY_BROKER_URL` through the environment or a `rag_celery_broker_url` secret file.
+
 ## Known dependency advisories
 
 The CI `pip-audit` gate (`.github/workflows/supply-chain.yml`) temporarily ignores `PYSEC-2026-311`, `-3813`, `-3814`, `-3815` (`chromadb` 1.5.9, including a pre-authentication code injection) and `PYSEC-2026-4403` to `-4406` (`orjson` 3.13.0). Both are the latest releases and no patched version exists yet. Keep Chroma off untrusted networks, and remove the ignores once fixes ship.

@@ -32,7 +32,7 @@ Use the [observability profile](deploy.md#optional-prometheus-and-grafana) with 
 
 ## Fast feedback
 
-Install `python -m pip install -e ".[sql]"` before running the full suite or `pytest -q tests/test_text2sql.py`. The SQL tests use a stub PostgreSQL connection and verify authentication and redaction through the HTTP route.
+Run `python -m pip install -e ".[celery,sql]"` before the full suite. Run `pytest -q tests/test_celery_ingestion.py` to check delivery and retries with a stub broker and isolated job store. The SQL tests use a stub PostgreSQL connection and verify authentication and redaction through the HTTP route.
 
 ```bash
 pytest -q

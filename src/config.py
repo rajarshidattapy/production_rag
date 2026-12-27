@@ -22,6 +22,7 @@ SECRET_FIELDS = (
     "redis_url",
     "rabbitmq_url",
     "postgres_dsn",
+    "celery_broker_url",
 )
 
 
@@ -63,7 +64,7 @@ class Settings(BaseSettings):
     redis_embedding_cache_ttl_seconds: int = Field(default=86_400, ge=60)
 
     # ---------- Background indexing ----------
-    ingest_queue: Literal["rabbitmq", "kafka"] = "rabbitmq"
+    ingest_queue: Literal["rabbitmq", "kafka", "celery"] = "rabbitmq"
     kafka_bootstrap_servers: str = "127.0.0.1:9092"
     kafka_ingest_topic: str = "rag.ingest-jobs"
     kafka_consumer_group: str = "rag-ingest"
@@ -77,6 +78,10 @@ class Settings(BaseSettings):
     # RabbitMQ rejects names starting with "amq." (reserved); the ingest worker would just
     # fail to declare the queue, so that's left for RabbitMQ to reject rather than checked here.
     ingest_queue_name: str = Field(default="rag.ingest", pattern=r"^[A-Za-z0-9._-]{1,128}$")
+
+    celery_broker_url: str = Field(default="redis://127.0.0.1:6379/0", repr=False)
+    celery_task_queue: str = "rag-ingest"
+    celery_visibility_timeout_seconds: int = Field(default=259_200, ge=60)
 
     # ---------- Chunking ----------
     chunk_size: int = 800

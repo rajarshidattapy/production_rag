@@ -46,6 +46,8 @@ def _consume_kafka(shutdown: Event) -> None:
 
 
 def main() -> None:
+    if settings.ingest_queue == "celery":
+        raise SystemExit("Start Celery with python -m celery -A src.celery_app:celery_app worker.")
     if settings.ingest_queue == "rabbitmq" and not settings.rabbitmq_url:
         raise SystemExit("RAG_RABBITMQ_URL must be set for the indexing worker.")
     if not settings.postgres_dsn:

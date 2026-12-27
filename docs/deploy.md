@@ -58,6 +58,18 @@ python -m scripts.migrate_sqlite --chat-db data/chat.db --prompt-db data/prompts
 
 Run the command where `RAG_POSTGRES_DSN` reaches the target. In Compose, start the `postgres` service and build the `api` image first. Use your usual Compose flags with `run --rm --no-deps api -m scripts.migrate_sqlite --chat-db /app/data/chat.db --prompt-db /app/data/prompts.db` to run the import inside the Compose network. Keep the backups outside the ingest directory after cutover.
 
+## Optional Celery worker
+
+Run the Celery override from the repository root. It builds the API and worker with the optional Celery dependencies and starts a private Redis broker with durable storage. The base RabbitMQ service remains part of the Compose stack.
+
+```bash
+docker compose -f src/deploy/docker-compose.yml -f src/deploy/compose.celery.yml up --build
+```
+
+Use both files again when stopping the stack. For a direct Python install, run `python -m pip install -e ".[celery]"`, set `RAG_INGEST_QUEUE=celery` for the API and worker, and configure both with the same `RAG_CELERY_BROKER_URL` and `RAG_CELERY_TASK_QUEUE`. Start the worker with `python -m celery -A src.celery_app:celery_app worker --loglevel=INFO`.
+
+Run one indexing worker. The API and worker must share the same data directory and use the same PostgreSQL database so both processes can access job records and uploads. Use the same embedding model and dimension for the API and worker. Set `RAG_CELERY_VISIBILITY_TIMEOUT_SECONDS` longer than the longest expected job. Drain the existing queue before switching transports.
+
 ## Optional Prometheus and Grafana
 
 Set a unique `GRAFANA_ADMIN_PASSWORD` in your shell or untracked `.env`. If you use the bundled RabbitMQ broker, leave `RAG_RABBITMQ_URL` unset so Compose uses the broker on its network. From the repository root, run:
