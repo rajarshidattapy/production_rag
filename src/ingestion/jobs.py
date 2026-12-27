@@ -1,6 +1,6 @@
 """Durable ingest-job state shared by API and worker processes.
 
-RabbitMQ owns delivery; PostgreSQL owns the user-visible job record. Keeping those
+The broker owns delivery; PostgreSQL owns the user-visible job record. Keeping those
 responsibilities separate lets API replicas poll and cancel work without sharing
 Python memory with the indexing worker.
 """
@@ -42,6 +42,19 @@ class IngestJobStore:
 
     def put(self, job_id: str, **fields: Any) -> dict[str, Any]:
         """Atomically merge fields into a job, preserving concurrent cancellation flags."""
+        record = self._put(job_id, expected_statuses=None, fields=fields)
+        assert record is not None
+        return record
+
+    def update_if_status(
+        self, job_id: str, expected_statuses: set[str], **fields: Any
+    ) -> dict[str, Any] | None:
+        """Update an existing job only if it still has one of the expected statuses."""
+        return self._put(job_id, expected_statuses=expected_statuses, fields=fields)
+
+    def _put(
+        self, job_id: str, *, expected_statuses: set[str] | None, fields: dict[str, Any]
+    ) -> dict[str, Any] | None:
         now = time.time()
         with self._connect() as connection:
             connection.execute("LOCK TABLE ingest_jobs IN SHARE ROW EXCLUSIVE MODE")
@@ -49,6 +62,8 @@ class IngestJobStore:
                 "SELECT payload FROM ingest_jobs WHERE id = %s", (job_id,)
             ).fetchone()
             record = json.loads(row["payload"]) if row else {}
+            if expected_statuses is not None and record.get("status") not in expected_statuses:
+                return None
             record.update(fields)
             status = str(record.get("status", "pending"))
             created_at = float(record.get("created_at", now))

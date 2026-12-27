@@ -14,10 +14,18 @@ from scripts.migrate_sqlite import migrate
 from src import api
 from src.chat.store import ChatStore
 from src.config import settings
+from src.database import connect
 from src.generation.citations import Citation
 from src.ingestion.chunker import Chunk
 from src.pipeline import RAGPipeline
 from src.prompt_management import PromptStore
+
+
+def test_application_connections_are_reused(postgres_dsn: str) -> None:
+    with connect(postgres_dsn) as first:
+        first_pid = first.info.backend_pid
+    with connect(postgres_dsn) as second:
+        assert second.info.backend_pid == first_pid
 
 
 def test_browser_backend_switch_pins_jobs_and_citations(tmp_path, monkeypatch) -> None:

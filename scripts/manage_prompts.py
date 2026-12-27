@@ -117,7 +117,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         sync_builtin_prompts(actor="cli-sync", store=store)
 
         if args.command == "sync":
-            print(f"Registered built-in prompt versions in {store.path}")
+            print("Registered built-in prompt versions.")
         elif args.command == "list":
             _print_versions(store, args.name)
         elif args.command == "show":

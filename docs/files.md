@@ -16,12 +16,14 @@ This is a RAG (Retrieval-Augmented Generation) application: it ingests documents
 | `docs.html` (docs.html)                                     | Browser-based renderer for the Markdown files in `docs/`.                                                               |
 | `pyproject.toml` (pyproject.toml)                           | Python project metadata, tooling configuration, lint/test settings.                                                     |
 | `requirements.txt` (requirements.txt)                       | Python dependencies.                                                                                                    |
-| `setup.py` (setup.py) | Package/install definition and console entry points.                                                                    |
+| `setup.py` (setup.py) | Package/install definition and optional Text-to-SQL extras for binary and system-linked PostgreSQL drivers.                                                                    |
 | `src/deploy/Dockerfile`                                     | Shared Docker and Podman image build for the API and worker. |
-| `src/deploy/docker-compose.yml`                             | Shared Compose stack for the API, worker, PostgreSQL, RabbitMQ, Redis, and Chroma. |
+| `src/deploy/docker-compose.yml`                             | Shared Compose stack for the API, worker, PostgreSQL, RabbitMQ, Redis, and Chroma, with optional Kafka and observability profiles. |
 | `src/deploy/enable-vector.sql` | Enables the vector extension when Compose initializes the PostgreSQL volume. |
 | `src/deploy/podman-compose.override.yml`                     | Rootless Podman UID/GID mapping for the API and worker bind mounts. |
 | `src/deploy/README.md`                                      | Container build context and deployment guide link. |
+| [deploy/observability](../deploy/observability) | Prometheus scrape settings, Grafana provisioning, and the multi-replica dashboard. |
+| [tests/test_observability_stack.py](../tests/test_observability_stack.py) | Checks Compose profiles, mount paths, scrape settings, and dashboard queries. |
 | `.env`                        | Local runtime settings and secrets; do not commit/share it.                                                             |
 | `.env.example`        | Example environment configuration; see source settings for the full set.                                                              |
 | `.github`                  | GitHub automation: CI, Docker publishing, dependency updates, supply-chain checks.                                      |
@@ -38,9 +40,10 @@ This is a RAG (Retrieval-Augmented Generation) application: it ingests documents
 | ------------------ | -------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------- |
 | API layer          | `api.py` (src/api.py)                                            | FastAPI app and HTTP endpoints: health, upload, ingest, query, streaming, users, chats, job status, metrics.                    |
 | Core orchestration | `pipeline.py` (src/pipeline.py)                        | The central RAG flow: load → screen → chunk → index → retrieve → generate → cite; also controls access and document visibility. |
+| Text-to-SQL | `text2sql.py` | Generates and validates restricted PostgreSQL SELECTs and retrieves bounded results with a read-only transaction. Loaded only by the optional SQL route. |
 | Settings           | `config.py` (src/config.py)                                | Reads and validates `RAG_*` environment configuration.                                                                          |
-| PostgreSQL | `database.py` (src/database.py) | Transactional connections, schema initialization, and readiness checks. |
-| Background worker  | `worker.py` (src/worker.py)                                | RabbitMQ consumer that processes queued ingestion jobs.                                                                         |
+| PostgreSQL | `database.py` (src/database.py) | Bounded connection pools, schema initialization, and readiness checks. |
+| Background worker  | `worker.py` (src/worker.py)                                | RabbitMQ or Kafka consumer that processes queued ingestion jobs.                                                                         |
 | MCP                | `mcp_server.py` (src/mcp\_server.py)                       | Read-only MCP interface for external AI clients: search, ask, inspect passages/sections/documents.                              |
 | Auditing           | `audit.py` (src/audit.py)                                    | Audit logging for security-sensitive operations.                                                                                |
 | Secrets            | `secret_files.py` (src/deploy/secret\_files.py)                     | Supports reading secrets from mounted files, useful in containers/Kubernetes.                                                   |
@@ -59,7 +62,8 @@ This is a RAG (Retrieval-Augmented Generation) application: it ingests documents
 | `chunker.py` (src/ingestion/chunker.py)         | Splits documents into parent sections and retrieval chunks.                                |
 | `metadata.py` (src/ingestion/metadata.py)     | Builds and validates metadata such as versions, hashes, source details, and access fields. |
 | `jobs.py` (src/ingestion/jobs.py)                     | PostgreSQL-backed ingestion jobs, including their target vector database, progress, cancellation, and retries.                        |
-| `queue.py` (src/ingestion/queue.py)                 | RabbitMQ publishing/consuming for background ingestion.                                    |
+| `queue.py` (src/ingestion/queue.py)                 | RabbitMQ publishing and consumption for background ingestion. |
+| [kafka.py](../src/ingestion/kafka.py) | Optional single-partition Kafka transport and manual offset commits for ingest job IDs. |
 
 
 ### `src/retrieval/` — finding relevant knowledge

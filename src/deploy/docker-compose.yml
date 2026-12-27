@@ -42,6 +42,37 @@ services:
       timeout: 5s
       retries: 5
 
+  # Optional single-node broker for RAG_INGEST_QUEUE=kafka, private to the Compose network.
+  kafka:
+    image: apache/kafka:4.3.2
+    container_name: rag-kafka
+    profiles: ["kafka"]
+    environment:
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_LISTENERS: PLAINTEXT://:9092,CONTROLLER://:9093
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@localhost:9093
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+      # Ingest jobs need a single-partition topic; the app creates it, this covers auto-create.
+      KAFKA_NUM_PARTITIONS: 1
+      KAFKA_LOG_DIRS: /var/lib/kafka/data
+    volumes:
+      # Waiting jobs must survive a broker restart, so the log is kept on a volume.
+      - kafka_data:/var/lib/kafka/data
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD-SHELL", "/opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server localhost:9092 > /dev/null"]
+      interval: 10s
+      timeout: 10s
+      retries: 10
+      start_period: 20s
+
   chroma:
     image: docker.io/chromadb/chroma:1.5.9
     container_name: rag-chromadb
@@ -72,15 +103,21 @@ services:
     build:
       context: ../..
       dockerfile: src/deploy/Dockerfile
-    container_name: rag-api
     ports:
-      - "8000:8000"
+      # Use the first available host port for each replica, starting at 8000.
+      - "${RAG_API_PORT_RANGE:-8000-8009}:8000"
     environment:
       - RAG_CHROMA_HOST=chroma
       - RAG_CHROMA_PORT=8000
       - RAG_VECTOR_BACKEND=${RAG_VECTOR_BACKEND:-chroma}
       - RAG_POSTGRES_DSN=${RAG_POSTGRES_DSN:-postgresql://rag:rag-local-only@postgres:5432/rag}
       - RAG_REDIS_URL=redis://redis:6379/0
+      - RAG_INGEST_QUEUE=${RAG_INGEST_QUEUE:-rabbitmq}
+      - RAG_KAFKA_BOOTSTRAP_SERVERS=${RAG_KAFKA_BOOTSTRAP_SERVERS:-kafka:9092}
+      - RAG_KAFKA_INGEST_TOPIC
+      - RAG_KAFKA_CONSUMER_GROUP
+      - RAG_KAFKA_TIMEOUT_SECONDS
+      - RAG_KAFKA_CLIENT_CONFIG
       - RAG_RABBITMQ_URL=${RAG_RABBITMQ_URL:-amqp://rag:rag-local-only@rabbitmq:5672/%2F}
       - RAG_LLM_PROVIDER=${RAG_LLM_PROVIDER:-openai}
       - RAG_LLM_MODEL=${RAG_LLM_MODEL:-gpt-4o-mini}
@@ -109,6 +146,8 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
+      chroma:
+        condition: service_healthy
       redis:
         condition: service_healthy
       rabbitmq:
@@ -135,10 +174,17 @@ services:
       - RAG_VECTOR_BACKEND=${RAG_VECTOR_BACKEND:-chroma}
       - RAG_POSTGRES_DSN=${RAG_POSTGRES_DSN:-postgresql://rag:rag-local-only@postgres:5432/rag}
       - RAG_REDIS_URL=redis://redis:6379/0
+      - RAG_INGEST_QUEUE=${RAG_INGEST_QUEUE:-rabbitmq}
+      - RAG_KAFKA_BOOTSTRAP_SERVERS=${RAG_KAFKA_BOOTSTRAP_SERVERS:-kafka:9092}
+      - RAG_KAFKA_INGEST_TOPIC
+      - RAG_KAFKA_CONSUMER_GROUP
+      - RAG_KAFKA_TIMEOUT_SECONDS
+      - RAG_KAFKA_CLIENT_CONFIG
       - RAG_RABBITMQ_URL=${RAG_RABBITMQ_URL:-amqp://rag:rag-local-only@rabbitmq:5672/%2F}
       - RAG_LLM_PROVIDER=${RAG_LLM_PROVIDER:-openai}
       - RAG_LLM_MODEL=${RAG_LLM_MODEL:-gpt-4o-mini}
       - RAG_OPENROUTER_MODE=${RAG_OPENROUTER_MODE:-auto}
+      - RAG_ALLOW_STORE_RESET=${RAG_ALLOW_STORE_RESET:-false}
       - RAG_REDACT_ANSWERS
       - RAG_SOURCE_ROLES
       - OPENAI_API_KEY=${OPENAI_API_KEY:-}
@@ -149,6 +195,8 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
+      chroma:
+        condition: service_healthy
       redis:
         condition: service_healthy
       rabbitmq:
@@ -156,6 +204,68 @@ services:
     restart: unless-stopped
     stop_grace_period: 90s
 
+  # Optional multi-replica observability. The built-in dashboard is enough for one
+  # API process; enable this profile when metrics need aggregating across replicas.
+  prometheus:
+    image: prom/prometheus:v3.16.0
+    profiles: ["observability"]
+    environment:
+      RAG_API_KEY: "${PROMETHEUS_RAG_API_KEY:-${RAG_API_KEY:-}}"
+    entrypoint:
+      - /bin/sh
+      - -ec
+      - |
+        (umask 077; printf '%s\n' "$$RAG_API_KEY" > /tmp/rag-api-token)
+        unset RAG_API_KEY
+        exec /bin/prometheus "$$@"
+      - prometheus
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.path=/prometheus
+      - --storage.tsdb.retention.time=${PROMETHEUS_RETENTION:-15d}
+    ports:
+      - "127.0.0.1:${PROMETHEUS_PORT:-9090}:9090"
+    volumes:
+      - ../../deploy/observability/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - prometheus_data:/prometheus
+    depends_on:
+      api:
+        condition: service_healthy
+    restart: unless-stopped
+
+  grafana:
+    image: grafana/grafana:13.3.0
+    profiles: ["observability"]
+    ports:
+      - "127.0.0.1:${GRAFANA_PORT:-3000}:3000"
+    environment:
+      - GF_SECURITY_ADMIN_USER=${GRAFANA_ADMIN_USER:-admin}
+      - GF_SECURITY_ADMIN_PASSWORD=${GRAFANA_ADMIN_PASSWORD:-}
+      - GF_USERS_ALLOW_SIGN_UP=false
+    # Validate inside the service so Compose can start the base stack with no Grafana password.
+    entrypoint:
+      - /bin/sh
+      - -ec
+      - |
+        case "$$GF_SECURITY_ADMIN_PASSWORD" in
+          ""|admin)
+            echo "Set GRAFANA_ADMIN_PASSWORD to a unique password before starting Grafana." >&2
+            exit 1
+            ;;
+        esac
+        exec /run.sh "$$@"
+      - grafana
+    volumes:
+      - ../../deploy/observability/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ../../deploy/observability/grafana/dashboards:/var/lib/grafana/dashboards:ro
+      - grafana_data:/var/lib/grafana
+    depends_on:
+      - prometheus
+    restart: unless-stopped
+
 volumes:
   chroma_data:
   postgres_data:
+  kafka_data:
+  prometheus_data:
+  grafana_data:

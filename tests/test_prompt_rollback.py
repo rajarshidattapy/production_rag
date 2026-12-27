@@ -124,3 +124,11 @@ def test_management_cli_registers_activates_and_rolls_back(
     assert (
         PromptStore(settings.postgres_dsn).current(DEFAULT_SYSTEM).prompt == DEFAULT_SYSTEM_PROMPT
     )  # type: ignore[union-attr]
+
+
+def test_management_cli_sync_reports_success_without_printing_dsn(capsys):
+    manage_prompts(["--actor", "test", "sync"])
+    output = capsys.readouterr().out
+    assert "Registered built-in prompt versions." in output
+    assert "password=" not in output
+    assert "postgresql://" not in output

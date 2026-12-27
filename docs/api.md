@@ -11,7 +11,7 @@ When `RAG_API_KEY` is set, send `Authorization: Bearer <key>` to protected endpo
 | Method | Path | Purpose |
 | --- | --- | --- |
 | GET | `/healthz` | Liveness; does not initialize heavy models. |
-| GET | `/readyz` | Readiness checks PostgreSQL, configured Redis, models, and the selected vector backend. |
+| GET | `/readyz` | Readiness checks PostgreSQL, configured Redis and Kafka, models, and the default vector backend. |
 | GET | `/stats` | Pipeline and store statistics. |
 | GET | `/metrics` | Prometheus-format application metrics. |
 | GET | `/` | Browser UI. |
@@ -30,10 +30,15 @@ When `RAG_API_KEY` is set, send `Authorization: Bearer <key>` to protected endpo
 | POST | `/ingest/jobs/{job_id}/cancel` | Request cancellation. |
 | POST | `/ingest/jobs/{job_id}/retry` | Retry a failed or cancelled job. |
 | POST | `/query` | Return an answer and citation previews. |
+| POST | `/query/sql` | Generate and execute a restricted PostgreSQL SELECT; return SQL, columns, rows, and truncation status. |
 | POST | `/query/stream` | Stream answer events as server-sent events. |
 | GET | `/chunks/{chunk_id}` | Fetch the full passage behind a citation preview. |
 
 `/query` and `/query/stream` accept a question plus optional retrieval controls: `top_k`, `use_hybrid`, `use_reranker`, and `self_heal`. Responses contain `answer` and `citations`; healed requests may also contain `healing` metadata. The API returns `X-Request-ID` on responses and usage headers where available.
+
+`POST /query/sql` accepts `{"question": "How many sales?"}` and returns `sql`, `columns`, `rows` and `truncated`. It returns up to 100 rows, requires a configured API key, and does not use document citations, streaming, self-healing, or document owner permissions. SQL generation sends the configured schema and question to the LLM provider. When `RAG_REDACT_ANSWERS=true`, the API screens response text, including strings inside structured cells. See [security](security.md) before configuring database access.
+
+With Kafka, `/ingest/async` returns `503` when the API can reject the submission. If the worker has already claimed it or the API cannot safely reject it, the response is `202` with a job ID. Kafka deliveries received after a `503` are skipped. Authorized callers can cancel a waiting or running job through any API replica that shares the PostgreSQL job database.
 
 ### Vector database selection
 

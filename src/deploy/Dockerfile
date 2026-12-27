@@ -2,6 +2,7 @@
 
 # ── Stage 1: dependency installer ──────────────────────────────────────────
 FROM docker.io/library/python:3.12-slim AS deps
+ARG INSTALL_SQL=false
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
@@ -11,6 +12,11 @@ WORKDIR /install
 
 COPY requirements.txt ./
 RUN pip install --no-cache-dir --prefix=/install/pkg -r requirements.txt
+RUN if [ "$INSTALL_SQL" = "true" ]; then \
+        apt-get update && apt-get install -y --no-install-recommends gcc libc6-dev libpq-dev \
+        && pip install --no-cache-dir --prefix=/install/pkg "sqlglot>=26,<28" "psycopg[c]>=3.2,<4" \
+        && rm -rf /var/lib/apt/lists/*; \
+    fi
 
 # ── Stage 2: model cache ────────────────────────────────────────────────────
 FROM docker.io/library/python:3.12-slim AS model-cache
@@ -27,6 +33,7 @@ RUN python scripts/cache_models.py
 
 # ── Stage 3: production runtime ─────────────────────────────────────────────
 FROM docker.io/library/python:3.12-slim AS runtime
+ARG INSTALL_SQL=false
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
@@ -45,10 +52,12 @@ COPY src ./src
 COPY scripts ./scripts
 COPY setup.py index.html ./
 
-# Apply Debian security updates and upgrade the base image's bundled pip (the
-# slim base lags behind on both), install curl for health checks, drop cache
-RUN apt-get update && apt-get upgrade -y \
-    && apt-get install -y --no-install-recommends curl \
+# Apply Debian security updates and install runtime libraries.
+RUN set -e; \
+    set -- curl; \
+    if [ "$INSTALL_SQL" = "true" ]; then set -- "$@" libpq5; fi; \
+    apt-get update && apt-get upgrade -y \
+    && apt-get install -y --no-install-recommends "$@" \
     && rm -rf /var/lib/apt/lists/* \
     && python -m pip install --no-cache-dir --upgrade "pip>=26.2"
 

@@ -641,8 +641,13 @@ def run(out: str | None) -> None:
                     pass
         llm.stop()
         shutil.rmtree(tmp, ignore_errors=True)
-        with psycopg.connect(test_dsn, connect_timeout=5) as conn:
-            conn.execute(sql.SQL("DROP SCHEMA IF EXISTS {} CASCADE").format(identifier))
+        try:
+            with psycopg.connect(
+                test_dsn, connect_timeout=5, options="-c statement_timeout=5000"
+            ) as conn:
+                conn.execute(sql.SQL("DROP SCHEMA IF EXISTS {} CASCADE").format(identifier))
+        except psycopg.Error:
+            print(f"Could not remove drill schema {schema}.", file=sys.stderr)
 
     h.check(
         "Isolation", "LLM calls reached the local fake", "more than 0", str(llm.hits), llm.hits > 0

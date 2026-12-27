@@ -11,11 +11,33 @@ export RAG_TEST_POSTGRES_DSN=postgresql://rag:rag-test@127.0.0.1:55432/rag
 
 Wait for PostgreSQL to accept connections before running tests. In PowerShell, set the DSN with `$env:RAG_TEST_POSTGRES_DSN = 'postgresql://rag:rag-test@127.0.0.1:55432/rag'`. The suite and operational drill create and remove isolated schemas.
 
+## Kafka ingestion
+
+Run the transport tests with:
+
+    python -m pytest -q tests/test_kafka_ingest_queue.py tests/test_ingest_queue.py
+
+Set RAG_TEST_KAFKA_BOOTSTRAP to a broker listener reachable from the test process to include the live Kafka round trip. The broker in the [Compose profile](deploy.md#optional-kafka-ingestion) listens on the private Compose network.
+
+## Observability profile
+
+```bash
+python -m pip install -r requirements.txt
+python -m pytest -q tests/test_observability_stack.py
+docker compose -f src/deploy/docker-compose.yml config --quiet
+docker compose -f src/deploy/docker-compose.yml --profile observability --profile kafka config --quiet
+```
+
+Use the [observability profile](deploy.md#optional-prometheus-and-grafana) with bearer authentication enabled for a runtime check. Confirm one healthy scrape target per replica at `http://localhost:9090/targets` and find the stream-failure panel in the provisioned Grafana dashboard.
+
 ## Fast feedback
+
+Install `python -m pip install -e ".[sql]"` before running the full suite or `pytest -q tests/test_text2sql.py`. The SQL tests use a stub PostgreSQL connection and verify authentication and redaction through the HTTP route.
 
 ```bash
 pytest -q
 pytest -q tests/test_evaluation.py
+pytest -q tests/test_text2sql.py
 pytest -q tests/test_deepeval_integration.py
 python -m scripts.evaluate_retrieval --demo-fixture --modes vector,hybrid,hybrid_reranked
 python scripts/operational_drill.py
@@ -44,4 +66,4 @@ fi
 
 Use the same Compose flags and files from startup with `ps` and `logs worker`. Verify that the API, PostgreSQL, RabbitMQ, Redis, and Chroma (when started) are healthy, and the worker is consuming the ingest queue. The first image build downloads model weights.
 
-To check browser switching, index a document with **Vector database** set to pgvector. Switch to ChromaDB and confirm its chunk count excludes that document. Switch back to pgvector and confirm the document is searchable. Open a saved citation after switching again to verify it still resolves against its original database.
+In a fresh browser, verify that **Server default** follows the server's configured backend. To check browser switching, index a document with **Vector database** set to pgvector. Switch to ChromaDB and confirm its chunk count excludes that document. Switch back to pgvector and confirm the document is searchable. Open a saved citation after switching again to verify it still resolves against its original database.

@@ -32,13 +32,15 @@ Documents -> Loader -> Chunker -> ChromaDB or pgvector (dense vectors, per langu
                                      |
                                      +-> BM25 index (built on first hybrid query)
 
-POST /ingest/async -> RabbitMQ -> indexing worker -> Loader (one job at a time)
+POST /ingest/async -> RabbitMQ (default) or Kafka -> indexing worker -> Loader (one job at a time)
 
 Query -> Detect language -> Vector search            (default)
                             or Hybrid search         (use_hybrid=true)
                          -> Cross-encoder reranker   (only if use_reranker=true)
                          -> Context budget -> LLM -> Answer + citation list
                          -> Verify and repair        (only if self_heal=true)
+
+POST /query/sql -> generate PostgreSQL SELECT -> validate -> read-only database -> SQL + rows
 
 MCP clients -> /mcp (read-only) -> search_knowledge_base, ask_knowledge_base, get_passage,
                                get_section, list_documents, knowledge_base_info
@@ -53,7 +55,7 @@ flowchart TD
     UI[Browser UI] -->|PDF only| UPLOAD["POST /upload<br/>checks .pdf extension and size"]
     UPLOAD --> SAVE[Save under data/uploads]
     SAVE --> ASYNC["POST /ingest/async"]
-    ASYNC --> QUEUE[(RabbitMQ)]
+    ASYNC --> QUEUE[(RabbitMQ or Kafka)]
     QUEUE --> WORKER["Indexing worker<br/>one job at a time"]
     WORKER --> INGEST[Ingest]
     SERVER["POST /ingest<br/>or scripts/ingest.py"] -->|path inside the data directory| INGEST
@@ -110,13 +112,20 @@ Open `http://localhost:8000`, or use the API documentation at `http://localhost:
 
 For a local PostgreSQL DSN, provision a database and a role that can create application tables. To run the API, ingestion worker, PostgreSQL, RabbitMQ, Redis, and Chroma together, follow the [Docker or Podman Compose quickstart](deploy.md#local-compose).
 
+For opt-in Kafka ingestion and shared job status, see [Kafka deployment](deploy.md#optional-kafka-ingestion).
+
 ## Configuration
+
+Text-to-SQL is optional. Install it for development with `python -m pip install -e ".[sql]"`. See [deployment](deploy.md#text-to-sql-installation) for a system-linked production install.
 
 Copy `.env.example` to `.env`; application settings commonly use the `RAG_` prefix; provider keys use their own names. At minimum configure an LLM provider/key. Common optional settings are `RAG_LLM_MODEL`, `RAG_DATA_DIR`, `RAG_CHROMA_PATH`, `RAG_API_KEY`, and `RAG_MCP_ENABLED`. Monitoring uses the separate `MONITOR_` prefix. Evaluation datasets are intentionally selected per corpus at the command line rather than shared across all uploaded knowledge. See the focused guides below before enabling production features.
 
-Use the **Vector database** selector in the browser sidebar to switch between ChromaDB and pgvector. The browser saves your choice, so switching takes effect without an environment setting or a restart. PostgreSQL stores application state in both modes. See [vector backends and data migration](deploy.md#database-configuration-and-upgrades).
+Use the **Vector database** selector in the browser sidebar to switch between ChromaDB and pgvector. The browser follows the server default until you choose a backend. It saves your choice, so switching takes effect without an environment setting or a restart. PostgreSQL stores application state in both modes. See [vector backends and data migration](deploy.md#database-configuration-and-upgrades).
 
+The separate Text-to-SQL endpoint is disabled until `RAG_TEXT2SQL_DSN`, `RAG_TEXT2SQL_SCHEMA`, and `RAG_API_KEY` are configured. It uses a shared PostgreSQL role, not document owner permissions; read [security](security.md) before enabling it.
 Optional DeepEval answer-correctness scoring can be installed and enabled separately; see [evaluation](evaluation.md).
+
+Use the optional [Prometheus and Grafana profile](deploy.md#optional-prometheus-and-grafana) to monitor multiple API replicas on one Docker host.
 
 ## Guides
 
@@ -131,7 +140,6 @@ Optional DeepEval answer-correctness scoring can be installed and enabled separa
 - [Production readiness](production_ready.md)
 - [Implemented novelties](novelties.md)
 - [Project file map](files.md)
-- [Future work](feature.md)
 
 ## License
 

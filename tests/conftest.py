@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import sys
 import uuid
+from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from threading import Event
@@ -14,7 +15,7 @@ from psycopg import sql
 from psycopg.conninfo import make_conninfo
 
 from src.config import Settings
-from src.database import connect
+from src.database import close_postgres_pool, connect
 from src.ingestion.chunker import Chunker
 from src.ingestion.loader import Document
 
@@ -49,7 +50,7 @@ def postgres_test_server() -> str:
 
 
 @pytest.fixture(autouse=True)
-def postgres_dsn(postgres_test_server: str, monkeypatch: pytest.MonkeyPatch):
+def postgres_dsn(postgres_test_server: str, monkeypatch: pytest.MonkeyPatch) -> Iterator[str]:
     from src.config import settings
 
     schema = f"test_{uuid.uuid4().hex}"
@@ -61,6 +62,7 @@ def postgres_dsn(postgres_test_server: str, monkeypatch: pytest.MonkeyPatch):
     try:
         yield dsn
     finally:
+        close_postgres_pool(dsn)
         with connect(postgres_test_server) as conn:
             conn.execute(sql.SQL("DROP SCHEMA {} CASCADE").format(identifier))
 
@@ -86,10 +88,13 @@ def isolate_chroma_path(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None
 
 
 @pytest.fixture(autouse=True)
-def local_ingest_worker(monkeypatch: pytest.MonkeyPatch, postgres_dsn: str) -> Event:
+def local_ingest_worker(
+    isolate_chroma_path: None, postgres_dsn: str, monkeypatch: pytest.MonkeyPatch
+) -> Iterator[Event]:
     """Exercise API/worker behavior without requiring RabbitMQ in unit tests."""
     from src import api
 
+    monkeypatch.setattr(api._settings, "ingest_queue", "rabbitmq")
     shutdown = Event()
     executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="test-index-worker")
     futures = []

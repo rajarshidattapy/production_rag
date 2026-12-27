@@ -40,9 +40,7 @@ def _metadata_filter(where: dict[str, Any] | None) -> tuple[str, list[Any]]:
         for operator, operand in operators.items():
             if operator in ("$eq", "$ne"):
                 comparison = "=" if operator == "$eq" else "IS DISTINCT FROM"
-                clauses.append(
-                    f"(metadata ? %s::text AND (metadata -> %s::text) {comparison} %s)"
-                )
+                clauses.append(f"(metadata ? %s::text AND (metadata -> %s::text) {comparison} %s)")
                 params.extend((field, field, Jsonb(operand)))
             elif operator in ("$in", "$nin"):
                 comparison = "= ANY" if operator == "$in" else "<> ALL"

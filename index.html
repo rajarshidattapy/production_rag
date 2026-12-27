@@ -12,7 +12,7 @@
     <button class="new-chat dash-open" id="openDash" type="button" title="Open the observability dashboard"><svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true"><path d="M2 14V8M6.5 14V2M11 14V6M14 14H1"/></svg>Observability</button><button class="new-chat" type="button" onclick="location.href='/docs.html'">Documentation</button>
     <div class="notice" id="uploadNotice"></div><div id="jobs" aria-live="polite"></div>
     <div class="history-label">Your chats</div><nav id="history" aria-label="Chat history"></nav>
-    <label class="vector-backend">Vector database<select id="vectorBackend"><option value="chroma">ChromaDB</option><option value="pgvector">pgvector</option></select></label>
+    <label class="vector-backend">Vector database<select id="vectorBackend"><option value="">Server default</option><option value="chroma">ChromaDB</option><option value="pgvector">pgvector</option></select></label>
     <div class="side-footer"><details><summary>Retrieval options</summary><div class="options"><label>Top results <input id="topK" type="number" min="1" max="20" value="5"></label><div class="checks"><label><input id="hybrid" type="checkbox"> Hybrid</label><label><input id="reranker" type="checkbox"> Re-rank</label><label><input id="healing" type="checkbox"> Self-heal</label></div></div></details><details style="margin-top:9px"><summary>Server folder</summary><form class="options" id="folderForm"><label>Folder inside the data directory<input id="folderPath" placeholder="data/my-docs" required></label><button class="link" id="indexFolder">Index this folder</button></form></details><details style="margin-top:9px"><summary>API access</summary><label class="options">Bearer token<input id="apiKey" type="text" placeholder="Optional"></label></details><div class="notice" id="stats"></div><div class="account"><span id="accountName"></span><button class="link" id="signOut" type="button">Sign out</button></div></div>
   </aside>
   <main class="workspace"><header class="topbar"><div><div id="chatTitle">New chat</div><div id="chatDocs">No PDFs attached</div></div><div class="status" id="status">Checking server...</div></header><section id="chat" aria-live="polite"></section><div class="composer-wrap"><form id="chatForm"><input id="chatFiles" type="file" accept="application/pdf,.pdf" multiple hidden><button class="attach" id="attachFiles" type="button" title="Add PDFs to this chat" aria-label="Add PDFs to this chat">+</button><input id="question" autocomplete="off" placeholder="Ask anything about your PDFs..." required><button>Send</button></form></div></main>
@@ -33,7 +33,8 @@ let chats=[],activeId=null,draft=null,account=null,authMode='login',ingestJobs=[
 const isIngesting=job=>job.status==='pending'||job.status==='running';
 const apiKey=$('apiKey');
 const vectorBackend=$('vectorBackend');
-vectorBackend.value=localStorage.getItem('ragVectorBackend')==='pgvector'?'pgvector':'chroma';
+const savedBackend=localStorage.getItem('ragVectorBackend');
+vectorBackend.value=['chroma','pgvector'].includes(savedBackend)?savedBackend:'';
 vectorBackend.onchange=()=>{
   localStorage.setItem('ragVectorBackend',vectorBackend.value);
   refreshStats();
