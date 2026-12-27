@@ -1,5 +1,24 @@
 # Testing
 
+## Kafka ingestion
+
+Run the transport tests with:
+
+    python -m pytest -q tests/test_kafka_ingest_queue.py tests/test_ingest_queue.py
+
+Set RAG_TEST_KAFKA_BOOTSTRAP to a broker listener reachable from the test process to include the live Kafka round trip. The broker in the [Compose profile](deploy.md#optional-kafka-ingestion) listens on the private Compose network.
+
+## Observability profile
+
+```bash
+python -m pip install -r requirements.txt
+python -m pytest -q tests/test_observability_stack.py
+docker compose -f src/deploy/docker-compose.yml config --quiet
+docker compose -f src/deploy/docker-compose.yml --profile observability --profile kafka config --quiet
+```
+
+Use the [observability profile](deploy.md#optional-prometheus-and-grafana) with bearer authentication enabled for a runtime check. Confirm one healthy scrape target per replica at `http://localhost:9090/targets` and find the stream-failure panel in the provisioned Grafana dashboard.
+
 ## Fast feedback
 
 Run `python -m pip install -e ".[celery,sql]"` before the full suite. Run `pytest -q tests/test_celery_ingestion.py` to check delivery and retries with a stub broker and isolated job store. The SQL tests use a stub PostgreSQL connection and verify authentication and redaction through the HTTP route.

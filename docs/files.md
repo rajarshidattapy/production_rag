@@ -20,7 +20,9 @@ This is a RAG (Retrieval-Augmented Generation) application: it ingests documents
 | `setup.py` (setup.py) | Package/install definition and optional Text-to-SQL extras for binary and system-linked PostgreSQL drivers.                                                                    |
 | `src/deploy/Dockerfile`                                     | Container image build instructions for the API/worker.                                                                  |
 | `src/deploy/compose.celery.yml` | Opt-in Celery transport and durable Redis broker. |
-| `src/deploy/docker-compose.yml`                             | Local multi-service deployment: API, worker, RabbitMQ, Redis, and Chroma.                                      |
+| `src/deploy/docker-compose.yml`                             | Local deployment for the API, worker, RabbitMQ, Redis, and Chroma, with optional Kafka and observability profiles.                                      |
+| [deploy/observability](../deploy/observability) | Prometheus scrape settings, Grafana provisioning, and the multi-replica dashboard. |
+| [tests/test_observability_stack.py](../tests/test_observability_stack.py) | Checks Compose profiles, mount paths, scrape settings, and dashboard queries. |
 | `.env`                        | Local runtime settings and secrets; do not commit/share it.                                                             |
 | `.env.example`        | Example environment configuration; see source settings for the full set.                                                              |
 | `.github`                  | GitHub automation: CI, Docker publishing, dependency updates, supply-chain checks.                                      |
@@ -40,7 +42,7 @@ This is a RAG (Retrieval-Augmented Generation) application: it ingests documents
 | Text-to-SQL | `text2sql.py` | Generates and validates restricted PostgreSQL SELECTs and retrieves bounded results with a read-only transaction. Loaded only by the optional SQL route. |
 | Settings           | `config.py` (src/config.py)                                | Reads and validates `RAG_*` environment configuration.                                                                          |
 | Celery transport | `celery_app.py` (src/celery_app.py) | Publishes job IDs and consumes them using the shared ingestion job store. |
-| Background worker  | `worker.py` (src/worker.py)                                | RabbitMQ consumer that processes queued ingestion jobs.                                                                         |
+| Background worker  | `worker.py` (src/worker.py)                                | RabbitMQ or Kafka consumer that processes queued ingestion jobs.                                                                         |
 | MCP                | `mcp_server.py` (src/mcp\_server.py)                       | Read-only MCP interface for external AI clients: search, ask, inspect passages/sections/documents.                              |
 | Auditing           | `audit.py` (src/audit.py)                                    | Audit logging for security-sensitive operations.                                                                                |
 | Secrets            | `secret_files.py` (src/deploy/secret\_files.py)                     | Supports reading secrets from mounted files, useful in containers/Kubernetes.                                                   |
@@ -59,7 +61,8 @@ This is a RAG (Retrieval-Augmented Generation) application: it ingests documents
 | `chunker.py` (src/ingestion/chunker.py)         | Splits documents into parent sections and retrieval chunks.                                |
 | `metadata.py` (src/ingestion/metadata.py)     | Builds and validates metadata such as versions, hashes, source details, and access fields. |
 | `jobs.py` (src/ingestion/jobs.py)                     | SQLite-backed ingestion-job state, progress, cancellation, retries.                        |
-| `queue.py` (src/ingestion/queue.py)                 | RabbitMQ publishing/consuming for background ingestion.                                    |
+| `queue.py` (src/ingestion/queue.py)                 | RabbitMQ publishing and consumption for background ingestion. |
+| [kafka.py](../src/ingestion/kafka.py) | Optional single-partition Kafka transport and manual offset commits for ingest job IDs. |
 
 
 ### `src/retrieval/` — finding relevant knowledge

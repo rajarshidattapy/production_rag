@@ -20,6 +20,32 @@ Use both files again when stopping the stack. For a direct Python install, run `
 
 Run one indexing worker. The API and worker must share the same data directory on one host because job records use SQLite and upload paths must resolve in both processes. Use the same embedding model and dimension for the API and worker. Set `RAG_CELERY_VISIBILITY_TIMEOUT_SECONDS` longer than the longest expected job. Drain the existing queue before switching transports.
 
+## Optional Prometheus and Grafana
+
+Set a unique `GRAFANA_ADMIN_PASSWORD` in your shell or untracked `.env`. If you use the bundled RabbitMQ broker, leave `RAG_RABBITMQ_URL` unset so Compose uses the broker on its network. From the repository root, run:
+
+```bash
+docker compose --env-file .env -f src/deploy/docker-compose.yml --profile observability up --build --scale api=3
+```
+
+Open Grafana at `http://localhost:3000` and sign in as `admin` by default, or use your configured `GRAFANA_ADMIN_USER`. Select **RAG / RAG API - Multi-replica overview**. Grafana uses `GRAFANA_ADMIN_PASSWORD` when initializing its data volume. Rotate the password in Grafana if the volume already exists.
+
+The API uses the first available ports in `RAG_API_PORT_RANGE` (default `8000-8009`). Prometheus and Grafana publish their ports on loopback. The base stack works without Grafana credentials. To use the bundled Kafka broker too, add `--profile kafka` and follow the [Kafka settings](#optional-kafka-ingestion).
+
+See [monitoring](monitoring_observability.md#compose-profile) for scrape credentials and target discovery.
+
+## Optional Kafka ingestion
+
+RabbitMQ is the default ingestion transport. To use Kafka, set `RAG_INGEST_QUEUE=kafka` for both the API and worker. With the bundled broker, run from the repository root:
+
+```bash
+docker compose --env-file .env --profile kafka -f src/deploy/docker-compose.yml up --build
+```
+
+The profile starts a private, single-node Kafka broker with a named data volume. For an external broker, set `RAG_KAFKA_BOOTSTRAP_SERVERS` and use the base Compose command. Use the same single-partition `RAG_KAFKA_INGEST_TOPIC` and `RAG_KAFKA_CONSUMER_GROUP` for the deployment. `RAG_KAFKA_CLIENT_CONFIG` accepts a JSON object with string, number, or boolean values for client settings such as SASL and TLS.
+
+Run the API and worker on a single host with the same local SQLite database and source directory. The worker commits offsets after the job ends and resumes interrupted jobs on redelivery. Drain the current broker before changing transports so its queued jobs can finish. Keep broker access private as described in [security](security.md#kafka-ingest).
+
 ## Text-to-SQL installation
 
 For a production Python install, provide a C compiler, Python development headers, and PostgreSQL client development headers with `pg_config`. Install `python -m pip install -e ".[sql-system]"` to build Psycopg against system libraries. The local development extra bundles the PostgreSQL client libraries. [Psycopg installation guide](https://www.psycopg.org/psycopg3/docs/basic/install.html)
@@ -61,7 +87,7 @@ Use this as the release gate, not as a claim that every deployment is automatica
 
 ## Explicit decisions
 
-Choose and document: retention policy, access model, per-user cost limits, incident owner, rollback procedure, and data-deletion process. Review [feature.md](feature.md) for known gaps before setting a production launch date.
+Choose and document: retention policy, access model, per-user cost limits, incident owner, rollback procedure, and data-deletion process.
 
 
 

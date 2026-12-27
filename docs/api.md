@@ -11,7 +11,7 @@ When `RAG_API_KEY` is set, send `Authorization: Bearer <key>` to protected endpo
 | Method | Path | Purpose |
 | --- | --- | --- |
 | GET | `/healthz` | Liveness; does not initialize heavy models. |
-| GET | `/readyz` | Readiness: models, database, and search indexes are available. |
+| GET | `/readyz` | Readiness for models, database, search indexes, and Kafka when enabled. |
 | GET | `/stats` | Pipeline and store statistics. |
 | GET | `/metrics` | Prometheus-format application metrics. |
 | GET | `/` | Browser UI. |
@@ -39,6 +39,8 @@ When `RAG_API_KEY` is set, send `Authorization: Bearer <key>` to protected endpo
 A Celery publication error returns `503` and remains retryable in job history. If the broker accepted the original message, the worker can still complete it. Retrying an unconfirmed publication reuses the job ID.
 
 `POST /query/sql` accepts `{"question": "How many sales?"}` and returns `sql`, `columns`, `rows` and `truncated`. It returns up to 100 rows, requires a configured API key, and does not use document citations, streaming, self-healing, or document owner permissions. SQL generation sends the configured schema and question to the LLM provider. When `RAG_REDACT_ANSWERS=true`, the API screens response text, including strings inside structured cells. See [security](security.md) before configuring database access.
+
+With Kafka, `/ingest/async` returns `503` when the API can reject the submission. If the worker has already claimed it or the API cannot safely reject it, the response is `202` with a job ID. Kafka deliveries received after a `503` are skipped. Authorized callers can cancel a waiting or running job through any API replica that shares the SQLite job database.
 
 ## Accounts and chats
 

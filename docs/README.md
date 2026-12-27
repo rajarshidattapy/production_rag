@@ -31,7 +31,7 @@ Documents -> Loader -> Chunker -> ChromaDB (dense vectors, per language)
                                      |
                                      +-> BM25 index (built on first hybrid query)
 
-POST /ingest/async -> RabbitMQ or Celery -> indexing worker -> Loader (one job at a time)
+POST /ingest/async -> RabbitMQ (default), Kafka, or Celery -> indexing worker -> Loader (one job at a time)
 
 Query -> Detect language -> Vector search            (default)
                             or Hybrid search         (use_hybrid=true)
@@ -54,7 +54,7 @@ flowchart TD
     UI[Browser UI] -->|PDF only| UPLOAD["POST /upload<br/>checks .pdf extension and size"]
     UPLOAD --> SAVE[Save under data/uploads]
     SAVE --> ASYNC["POST /ingest/async"]
-    ASYNC --> QUEUE[(RabbitMQ or Celery)]
+    ASYNC --> QUEUE[(RabbitMQ, Kafka, or Celery)]
     QUEUE --> WORKER["Indexing worker<br/>one job at a time"]
     WORKER --> INGEST[Ingest]
     SERVER["POST /ingest<br/>or scripts/ingest.py"] -->|path inside the data directory| INGEST
@@ -109,6 +109,8 @@ python -m uvicorn src.api:app --reload
 
 Open `http://localhost:8000`, or use the API documentation at `http://localhost:8000/docs`. For a server-side document, call `POST /ingest`; then call `POST /query` with `{"question": "..."}`.
 
+For opt-in Kafka ingestion and shared job status, see [Kafka deployment](deploy.md#optional-kafka-ingestion).
+
 ## Configuration
 
 RabbitMQ is the default ingestion transport. Use the [Celery override](deploy.md#optional-celery-worker) for a Celery worker with a durable Redis broker.
@@ -119,6 +121,8 @@ Copy `.env.example` to `.env`; application settings commonly use the `RAG_` pref
 
 The separate Text-to-SQL endpoint is disabled until `RAG_TEXT2SQL_DSN`, `RAG_TEXT2SQL_SCHEMA`, and `RAG_API_KEY` are configured. It uses a shared PostgreSQL role, not document owner permissions; read [security](security.md) before enabling it.
 Optional DeepEval answer-correctness scoring can be installed and enabled separately; see [evaluation](evaluation.md).
+
+Use the optional [Prometheus and Grafana profile](deploy.md#optional-prometheus-and-grafana) to monitor multiple API replicas on one Docker host.
 
 ## Guides
 
@@ -133,7 +137,6 @@ Optional DeepEval answer-correctness scoring can be installed and enabled separa
 - [Production readiness](production_ready.md)
 - [Implemented novelties](novelties.md)
 - [Project file map](files.md)
-- [Future work](feature.md)
 
 ## License
 

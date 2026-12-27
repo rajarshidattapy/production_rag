@@ -62,14 +62,21 @@ class Settings(BaseSettings):
     redis_embedding_cache_ttl_seconds: int = Field(default=86_400, ge=60)
 
     # ---------- Background indexing ----------
-    # Required by POST /ingest/async. The API only publishes; a separate
+    ingest_queue: Literal["rabbitmq", "kafka", "celery"] = "rabbitmq"
+    kafka_bootstrap_servers: str = "127.0.0.1:9092"
+    kafka_ingest_topic: str = "rag.ingest-jobs"
+    kafka_consumer_group: str = "rag-ingest"
+    kafka_timeout_seconds: float = Field(default=10.0, gt=0)
+    kafka_client_config: dict[str, str | bool | int | float] = Field(
+        default_factory=dict, repr=False
+    )
+    # When using RabbitMQ, this URL is required by POST /ingest/async. The API only publishes; a separate
     # ``python -m src.worker`` process consumes and indexes one job at a time.
     rabbitmq_url: str | None = Field(default=None, repr=False)
     # RabbitMQ rejects names starting with "amq." (reserved); the ingest worker would just
     # fail to declare the queue, so that's left for RabbitMQ to reject rather than checked here.
     ingest_queue_name: str = Field(default="rag.ingest", pattern=r"^[A-Za-z0-9._-]{1,128}$")
 
-    ingest_queue: Literal["rabbitmq", "celery"] = "rabbitmq"
     celery_broker_url: str = Field(default="redis://127.0.0.1:6379/0", repr=False)
     celery_task_queue: str = "rag-ingest"
     celery_visibility_timeout_seconds: int = Field(default=259_200, ge=60)
