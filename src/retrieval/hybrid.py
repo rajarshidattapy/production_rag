@@ -208,7 +208,7 @@ class HybridRetriever:
         # Guards the index: appends mutate it while searches read it.
         self._index_lock = threading.RLock()
         self._corpus_ids: list[str] = []
-        self._store_version = ""  # The collection these chunks came from; a reset changes it.
+        self._store_version = ""  # Changes when chunks are deleted, by any process.
         self._stale = False  # Start False to allow loading from disk on query.
         # If disk load fails or misses, search will trigger build_index.
 
@@ -224,7 +224,7 @@ class HybridRetriever:
         """
         bm25 = _InvertedBM25()
         ids: list[str] = []
-        store_version = self.vector_store.version()  # before reading, so a reset meanwhile shows
+        store_version = self.vector_store.version()  # before reading, so a deletion meanwhile shows
         for page in self.vector_store.iter_chunks(include_metadata=False):
             ids.extend(c["id"] for c in page)
             bm25.add_documents(self._tokenize(c["document"]) for c in page)
@@ -493,7 +493,8 @@ class HybridRetriever:
             if (
                 self._bm25 is None
                 or self._stale
-                or len(self._corpus_ids) != current_count
+                # Unique IDs: a chunk added during a build can make paging repeat another one.
+                or len(self._id_set) != current_count
                 or self._store_version != store_version
             ):
                 self.build_index()

@@ -19,6 +19,10 @@ CREATE TABLE IF NOT EXISTS rag_vectors (
     embedding vector NOT NULL,
     PRIMARY KEY (collection, id)
 );
+CREATE TABLE IF NOT EXISTS rag_vector_revisions (
+    collection TEXT PRIMARY KEY,
+    revision UUID NOT NULL
+);
 """
 _COMPARISONS = {"$gt": ">", "$gte": ">=", "$lt": "<", "$lte": "<="}
 
@@ -74,6 +78,12 @@ class PgVectorCollection:
         self.name = name
         self.embedding_function = embedding_function
         initialize_schema(dsn, _SCHEMA)
+        with connect(dsn) as conn:
+            conn.execute(
+                "INSERT INTO rag_vector_revisions VALUES (%s, gen_random_uuid()) "
+                "ON CONFLICT DO NOTHING",
+                (name,),
+            )
 
     def add(self, *, ids, documents, metadatas, embeddings=None) -> None:
         if embeddings is None:
@@ -105,19 +115,14 @@ class PgVectorCollection:
                 values,
             )
 
-    @property
-    def id(self) -> str:
-        """The transaction that added the first chunk, so chunks added after a reset differ.
-
-        A chunk that sorts first can also change it, which costs its reader one rebuild.
-        """
+    def revision(self) -> str:
+        """Identify the latest deletion, or this collection's creation before the first one."""
         with connect(self.dsn) as conn:
             row = conn.execute(
-                "SELECT xmin::text AS added_by FROM rag_vectors WHERE collection = %s "
-                "ORDER BY id LIMIT 1",
-                (self.name,),
+                "SELECT revision FROM rag_vector_revisions WHERE collection = %s", (self.name,)
             ).fetchone()
-        return "" if row is None else row["added_by"]
+        assert row is not None
+        return str(row["revision"])
 
     def count(self) -> int:
         with connect(self.dsn) as conn:
@@ -183,3 +188,8 @@ class PgVectorCollection:
                     "DELETE FROM rag_vectors WHERE collection = %s AND id = ANY(%s::text[])",
                     (self.name, ids),
                 )
+            conn.execute(
+                "UPDATE rag_vector_revisions SET revision = gen_random_uuid() "
+                "WHERE collection = %s",
+                (self.name,),
+            )

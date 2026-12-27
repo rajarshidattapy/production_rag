@@ -26,6 +26,12 @@ def vector_store(temp_chroma_dir: Path) -> VectorStore:
     )
 
 
+def _numbered_chunks(word: str) -> list[Chunk]:
+    return [
+        Chunk(content=f"{word}{i} text", metadata={"n": i}, chunk_id=f"{word}{i}") for i in range(4)
+    ]
+
+
 @pytest.fixture
 def indexed_store(vector_store: VectorStore) -> VectorStore:
     """Pre-populate a vector store with sample chunks."""
@@ -536,37 +542,110 @@ class TestReranker:
             assert hybrid2._bm25 is not None
 
     @pytest.mark.parametrize("held", ["in memory", "on disk"])
+    @pytest.mark.parametrize("change", ["reset", "replace"])
     @pytest.mark.parametrize("backend", ["chroma", "pgvector"])
-    def test_hybrid_rebuilds_after_a_reset_to_the_same_size(
-        self, tmp_path: Path, postgres_dsn: str, backend: str, held: str
+    def test_hybrid_rebuilds_when_another_process_swaps_in_as_many_chunks(
+        self, tmp_path: Path, postgres_dsn: str, backend: str, change: str, held: str
     ) -> None:
-        """The worker resets the store while the API still has an index of the old chunks."""
+        """The worker changes the store while the API still has an index of the old chunks."""
         from src.retrieval.hybrid import HybridRetriever
 
         def open_store() -> VectorStore:
-            return VectorStore(
-                "same_size", tmp_path / "s", backend=backend, postgres_dsn=postgres_dsn
-            )
-
-        def fill(store: VectorStore, word: str) -> None:
-            store.add_unsearchable(
-                [
-                    Chunk(content=f"{word}{i} text", metadata={"n": i}, chunk_id=f"{word}{i}")
-                    for i in range(4)
-                ]
-            )
+            return VectorStore("swap", tmp_path / "s", backend=backend, postgres_dsn=postgres_dsn)
 
         api, worker = open_store(), open_store()
-        fill(worker, "old")
+        worker.add_unsearchable(_numbered_chunks("kept") + _numbered_chunks("old"))
         hybrid = HybridRetriever(api)
         assert [r["id"] for r in hybrid._bm25_search("old2", k=1)] == ["old2"]
 
-        worker.delete_collection()
-        fill(worker, "new")
+        if change == "reset":
+            worker.delete_collection()
+            worker.add_unsearchable(_numbered_chunks("kept"))
+        worker.add_unsearchable(_numbered_chunks("new"))
+        if change == "replace":
+            worker.delete_chunks([c.chunk_id for c in _numbered_chunks("old")])
         if held == "on disk":
             hybrid = HybridRetriever(open_store())
 
         assert [r["id"] for r in hybrid._bm25_search("new2", k=1)] == ["new2"]
+
+    def test_interrupted_deletion_still_changes_the_version(
+        self, vector_store: VectorStore
+    ) -> None:
+        from unittest.mock import patch
+
+        vector_store.add_unsearchable(_numbered_chunks("old"))
+        before = vector_store.version()
+        delete = type(vector_store._collection).delete
+
+        def delete_then_crash(*args: object, **kwargs: object) -> None:
+            delete(*args, **kwargs)
+            raise KeyboardInterrupt
+
+        with (
+            patch.object(type(vector_store._collection), "delete", delete_then_crash),
+            pytest.raises(KeyboardInterrupt),
+        ):
+            vector_store.delete_chunks(["old1"])
+
+        assert vector_store.count() == 3
+        assert vector_store.version() != before
+
+    def test_recreated_pgvector_database_has_another_version(
+        self, tmp_path: Path, postgres_dsn: str
+    ) -> None:
+        from src.database import connect
+
+        def open_store() -> VectorStore:
+            return VectorStore("db", tmp_path / "s", backend="pgvector", postgres_dsn=postgres_dsn)
+
+        before = open_store().version()
+        assert open_store().version() == before
+        with connect(postgres_dsn) as conn:
+            conn.execute("DROP TABLE rag_vectors, rag_vector_revisions")
+        assert open_store().version() != before
+
+    def test_hybrid_finds_chunks_added_while_its_index_was_built(
+        self, tmp_path: Path, postgres_dsn: str
+    ) -> None:
+        from unittest.mock import patch
+
+        from src.retrieval.hybrid import HybridRetriever
+
+        store = VectorStore("busy", tmp_path / "s", backend="pgvector", postgres_dsn=postgres_dsn)
+        store.add_unsearchable(_numbered_chunks("middle"))
+        hybrid = HybridRetriever(store)
+
+        def add_between_pages(**options: object):
+            for page in VectorStore.iter_chunks(store, page_size=2, **options):
+                yield page
+                store.add_unsearchable(_numbered_chunks("after")[:2])  # sorts into page one
+
+        with patch.object(store, "iter_chunks", add_between_pages):
+            hybrid.build_index()
+
+        assert [r["id"] for r in hybrid._bm25_search("after1", k=1)] == ["after1"]
+
+    @pytest.mark.parametrize("backend", ["chroma", "pgvector"])
+    def test_hybrid_does_not_rebuild_after_adding_chunks(
+        self, tmp_path: Path, postgres_dsn: str, backend: str
+    ) -> None:
+        from unittest.mock import patch
+
+        from src.retrieval.hybrid import HybridRetriever
+
+        store = VectorStore("grow", tmp_path / "s", backend=backend, postgres_dsn=postgres_dsn)
+        store.add_unsearchable(_numbered_chunks("middle"))
+        hybrid = HybridRetriever(store)
+        hybrid.build_index()
+
+        for word in ("after", "zulu"):  # IDs that sort before and after the existing ones
+            store.add_unsearchable(_numbered_chunks(word))
+            assert hybrid.add_chunks(_numbered_chunks(word))
+
+        with patch.object(hybrid, "build_index") as rebuild:
+            assert [r["id"] for r in hybrid._bm25_search("after2", k=1)] == ["after2"]
+        rebuild.assert_not_called()
 
     def test_vector_store_http_client(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """Verify VectorStore initializes chromadb.HttpClient when chroma_host is provided."""

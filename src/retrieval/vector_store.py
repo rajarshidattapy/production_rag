@@ -368,13 +368,18 @@ class VectorStore:
         return self._call("count")
 
     def version(self) -> str:
-        """Identify the collection; a reset by any process changes this.
+        """Identify the latest deletion or reset, by any process.
 
-        Adding or deleting some of its chunks usually doesn't, so compare ``count()`` too. With
-        Chroma, another process's reset shows only after the next call that reaches the
-        server, such as ``count()``.
+        Adding chunks doesn't change this, but it does change ``count()``. If neither has
+        changed, the collection still holds the same chunks.
         """
-        return self._collection_call(lambda collection: str(collection.id))
+        if self.backend == "pgvector":
+            return self._call("revision")
+        # Fetched again, because our handle doesn't see another process's changes.
+        current = self._collection_call(
+            lambda _: self._client.get_collection(self.collection_name, self._embedding_fn)
+        )
+        return f"{current.id}:{(current.metadata or {}).get('revision', '')}"
 
     def embedding_cache_stats(self) -> dict[str, int]:
         """Return query-embedding cache hit/miss/size counters for this store."""
@@ -525,7 +530,13 @@ class VectorStore:
 
     def delete_chunks(self, chunk_ids: list[str]) -> None:
         """Remove specific chunks by ID."""
+        if self.backend == "pgvector":  # records its new revision in the same transaction
+            self._call("delete", ids=chunk_ids)
+            return
+        # Before, in case this stops halfway; after, for anyone who read the chunks in between.
+        self._call("modify", metadata={"revision": uuid.uuid4().hex})
         self._call("delete", ids=chunk_ids)
+        self._call("modify", metadata={"revision": uuid.uuid4().hex})
 
 
 class _ChromaEmbeddingFunction:
