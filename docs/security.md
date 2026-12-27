@@ -26,4 +26,6 @@ Keep the optional Celery Redis broker private. Provide `RAG_CELERY_BROKER_URL` t
 
 ## Known dependency advisories
 
+The runtime image removes pip and its bootstrap bundle. This excludes the older setuptools component listed in pip's bundled SBOM for [CVE-2025-47273](https://github.com/advisories/GHSA-5rjg-fvgr-3xxf). The image vulnerability gate remains in force.
+
 The CI `pip-audit` gate (`.github/workflows/supply-chain.yml`) temporarily ignores `PYSEC-2026-311`, `-3813`, `-3814`, `-3815` (`chromadb` 1.5.9, including a pre-authentication code injection) and `PYSEC-2026-4403` to `-4406` (`orjson` 3.13.0). Both are the latest releases and no patched version exists yet. Keep Chroma off untrusted networks, and remove the ignores once fixes ship.

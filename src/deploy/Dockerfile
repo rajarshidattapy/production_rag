@@ -56,14 +56,16 @@ COPY src ./src
 COPY scripts ./scripts
 COPY setup.py index.html ./
 
-# Apply Debian security updates and install runtime libraries.
+# Apply Debian security updates and install runtime libraries. Package installation
+# happens in the deps stage, so remove pip and its bootstrap bundle from runtime.
 RUN set -e; \
     set -- curl; \
     if [ "$INSTALL_SQL" = "true" ]; then set -- "$@" libpq5; fi; \
     apt-get update && apt-get upgrade -y \
     && apt-get install -y --no-install-recommends "$@" \
     && rm -rf /var/lib/apt/lists/* \
-    && python -m pip install --no-cache-dir --upgrade "pip>=26.2"
+    && python -m pip uninstall --yes pip \
+    && rm -rf /usr/local/lib/python3.12/ensurepip
 
 # Run as a non-root user
 RUN groupadd --gid 1001 app \

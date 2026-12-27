@@ -161,4 +161,4 @@ Before indexing, the service screens hidden control text, prompt-injection signa
 
 Avoid sensitive values in logs, Prometheus labels, and trace attributes. Restrict access to `/metrics`, backups, data volumes, and the vector store. Rotate credentials after exposure and test restoration from backups.
 
-The runtime image (`src/deploy/Dockerfile`) applies Debian security updates and upgrades the bundled `pip` at build time, and runs as a non-root user. The publish workflow (`.github/workflows/docker-publish.yml`) blocks images with fixable HIGH or CRITICAL findings, so rebuild to pick up new OS fixes when that gate fails.
+The runtime image (`src/deploy/Dockerfile`) applies Debian security updates, removes pip and its `ensurepip` bootstrap bundle, and runs as a non-root user. Install Python dependencies in the build stage and rebuild the image to apply changes. The publish workflow (`.github/workflows/docker-publish.yml`) fails its vulnerability gate on fixable HIGH or CRITICAL findings.

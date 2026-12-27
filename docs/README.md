@@ -129,6 +129,8 @@ Optional DeepEval answer-correctness scoring can be installed and enabled separa
 
 Use the optional [Prometheus and Grafana profile](deploy.md#optional-prometheus-and-grafana) to monitor multiple API replicas on one Docker host.
 
+Add Python dependencies at image build time. The runtime image ships without pip. See [deployment](deploy.md#operational-safety).
+
 ## Guides
 
 - [API reference](api.md)

@@ -18,7 +18,7 @@ This is a RAG (Retrieval-Augmented Generation) application: it ingests documents
 | `requirements-celery.txt` | Optional Celery and Redis transport dependencies for the container build and audit. |
 | `requirements.txt` (requirements.txt)                       | Python dependencies.                                                                                                    |
 | `setup.py` (setup.py) | Package/install definition and optional Text-to-SQL extras for binary and system-linked PostgreSQL drivers.                                                                    |
-| `src/deploy/Dockerfile`                                     | Shared Docker and Podman image build for the API and worker. |
+| `src/deploy/Dockerfile`                                     | Shared Docker and Podman build that installs Python dependencies in a build stage and removes pip from the runtime. |
 | `src/deploy/docker-compose.yml`                             | Shared Compose stack for the API, worker, PostgreSQL, RabbitMQ, Redis, and Chroma, with optional Kafka and observability profiles. |
 | `src/deploy/enable-vector.sql` | Enables the vector extension when Compose initializes the PostgreSQL volume. |
 | `src/deploy/podman-compose.override.yml`                     | Rootless Podman UID/GID mapping for the API and worker bind mounts. |
