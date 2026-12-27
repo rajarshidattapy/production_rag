@@ -114,7 +114,7 @@ class IngestJobStore:
             """
             DELETE FROM ingest_jobs WHERE id IN (
                 SELECT id FROM ingest_jobs
-                WHERE status NOT IN ('pending', 'running')
+                WHERE status NOT IN ('pending', 'running', 'publish_failed')
                 ORDER BY created_at ASC
                 LIMIT ?
             )

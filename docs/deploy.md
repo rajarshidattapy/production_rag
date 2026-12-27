@@ -8,6 +8,18 @@ docker compose -f src/deploy/docker-compose.yml up --build
 
 The deployment definition runs the API, ingestion worker, RabbitMQ, Redis, and supporting services. Provide secrets through environment variables or mounted secret files; never bake `.env` into an image.
 
+## Optional Celery worker
+
+Run the Celery override from the repository root. It builds the API and worker with the optional Celery dependencies and starts a private Redis broker with durable storage. The base RabbitMQ service remains part of the Compose stack.
+
+```bash
+docker compose -f src/deploy/docker-compose.yml -f src/deploy/compose.celery.yml up --build
+```
+
+Use both files again when stopping the stack. For a direct Python install, run `python -m pip install -e ".[celery]"`, set `RAG_INGEST_QUEUE=celery` for the API and worker, and configure both with the same `RAG_CELERY_BROKER_URL` and `RAG_CELERY_TASK_QUEUE`. Start the worker with `python -m celery -A src.celery_app:celery_app worker --loglevel=INFO`.
+
+Run one indexing worker. The API and worker must share the same data directory on one host because job records use SQLite and upload paths must resolve in both processes. Use the same embedding model and dimension for the API and worker. Set `RAG_CELERY_VISIBILITY_TIMEOUT_SECONDS` longer than the longest expected job. Drain the existing queue before switching transports.
+
 ## Optional Prometheus and Grafana
 
 Set a unique `GRAFANA_ADMIN_PASSWORD` in your shell or untracked `.env`. If you use the bundled RabbitMQ broker, leave `RAG_RABBITMQ_URL` unset so Compose uses the broker on its network. From the repository root, run:

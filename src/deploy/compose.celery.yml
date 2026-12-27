@@ -1,0 +1,40 @@
+x-celery-environment: &celery-environment
+  RAG_INGEST_QUEUE: celery
+  RAG_CELERY_BROKER_URL: ${RAG_CELERY_BROKER_URL:-redis://celery-broker:6379/0}
+  RAG_CELERY_TASK_QUEUE: ${RAG_CELERY_TASK_QUEUE:-rag-ingest}
+  RAG_CELERY_VISIBILITY_TIMEOUT_SECONDS: ${RAG_CELERY_VISIBILITY_TIMEOUT_SECONDS:-259200}
+
+services:
+  api:
+    build:
+      args:
+        INSTALL_CELERY: "true"
+    environment: *celery-environment
+    depends_on:
+      celery-broker:
+        condition: service_healthy
+
+  worker:
+    build:
+      args:
+        INSTALL_CELERY: "true"
+    command: ["-m", "celery", "-A", "src.celery_app:celery_app", "worker", "--loglevel=INFO"]
+    environment: *celery-environment
+    depends_on:
+      celery-broker:
+        condition: service_healthy
+
+  celery-broker:
+    image: redis:7.2.17-alpine
+    command: ["redis-server", "--appendonly", "yes", "--maxmemory-policy", "noeviction"]
+    volumes:
+      - celery_broker_data:/data
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+volumes:
+  celery_broker_data:
