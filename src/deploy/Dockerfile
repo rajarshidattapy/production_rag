@@ -54,7 +54,9 @@ COPY --from=model-cache /model-cache /app/.cache
 # Copy application source only (no dev tools, no test files)
 COPY src ./src
 COPY scripts ./scripts
-COPY setup.py index.html ./
+COPY setup.py index.html docs.html ./
+# Rendered by docs.html
+COPY docs ./docs
 # Read by `scripts.evaluate --create-sample-dataset`
 COPY data/golden_dataset/dataset.jsonl ./data/golden_dataset/
 

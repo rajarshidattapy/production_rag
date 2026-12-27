@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from src.ingestion.chunker import Chunker
+from src.ingestion.chunker import Chunk, Chunker
 from src.ingestion.loader import Document
 from src.retrieval.vector_store import VectorStore
 
@@ -119,6 +119,20 @@ class TestVectorStore:
             assert "id" in chunk
             assert "document" in chunk
             assert "metadata" in chunk
+
+    def test_add_chunks_without_a_reported_batch_limit(
+        self, vector_store: VectorStore, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Chroma's HTTP client reports -1 when the server advertises no limit."""
+        from src.ingestion.chunker import Chunk
+
+        monkeypatch.setattr(vector_store._client, "get_max_batch_size", lambda: -1)
+        chunks = [
+            Chunk(content=f"text {i}", metadata={"source": "t.txt"}, chunk_id=f"id-{i}", doc_id="d")
+            for i in range(3)
+        ]
+        assert vector_store.add_chunks(chunks) == 3
+        assert vector_store.count() == 3
 
     def test_add_chunks_batches_large_inserts(
         self, vector_store: VectorStore, monkeypatch: pytest.MonkeyPatch
@@ -520,6 +534,34 @@ class TestReranker:
             mock_build.assert_not_called()
             assert hybrid2._corpus_ids == initial_ids
             assert hybrid2._bm25 is not None
+
+    @pytest.mark.parametrize("held", ["in memory", "on disk"])
+    @pytest.mark.parametrize("backend", ["chroma", "pgvector"])
+    def test_hybrid_rebuilds_after_a_reset_to_the_same_size(
+        self, tmp_path: Path, postgres_dsn: str, backend: str, held: str
+    ) -> None:
+        """The worker resets the store while the API still has an index of the old chunks."""
+        from src.retrieval.hybrid import HybridRetriever
+
+        def open_store() -> VectorStore:
+            return VectorStore("same_size", tmp_path / "s", backend=backend, postgres_dsn=postgres_dsn)
+
+        def fill(store: VectorStore, word: str) -> None:
+            store.add_unsearchable(
+                [Chunk(content=f"{word}{i} text", chunk_id=f"{word}{i}") for i in range(4)]
+            )
+
+        api, worker = open_store(), open_store()
+        fill(worker, "old")
+        hybrid = HybridRetriever(api)
+        assert [r["id"] for r in hybrid._bm25_search("old2", k=1)] == ["old2"]
+
+        worker.delete_collection()
+        fill(worker, "new")
+        if held == "on disk":
+            hybrid = HybridRetriever(open_store())
+
+        assert [r["id"] for r in hybrid._bm25_search("new2", k=1)] == ["new2"]
 
     def test_vector_store_http_client(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """Verify VectorStore initializes chromadb.HttpClient when chroma_host is provided."""

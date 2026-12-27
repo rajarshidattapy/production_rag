@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+import asyncio
 from pathlib import Path
+from typing import Any
+from unittest.mock import patch
 
 import pytest
 
+from src.ingestion.chunker import Chunk
 from src.pipeline import RAGPipeline
 
 
@@ -56,6 +60,85 @@ class TestRAGPipeline:
         pipeline = RAGPipeline()
         pipeline.reset()
         assert pipeline.vector_store.count() == 0
+
+    def test_reset_clears_languages_this_process_never_opened(self) -> None:
+        chunk = Chunk(
+            content="Hallo Welt", metadata={"source": "de.txt"}, chunk_id="de1", doc_id="de"
+        )
+        RAGPipeline()._get_vector_store("de").add_chunks([chunk])
+
+        fresh = RAGPipeline()
+        fresh.reset()
+        assert fresh._get_vector_store("de").count() == 0
+
+    @pytest.mark.parametrize("use_async", [False, True])
+    def test_only_passages_the_model_saw_are_cited(
+        self, sample_docs_dir: Path, use_async: bool
+    ) -> None:
+        pipeline = RAGPipeline()
+        pipeline.reset()
+        pipeline.ingest(sample_docs_dir)
+        question = "What is retrieval augmented generation?"
+        available = pipeline.search(question, top_k=3)
+        assert len(available) > 1
+        # Room for the first passage and part of the second.
+        budget = len(available[0]["document"]) + 5
+        pipeline.config = pipeline.config.model_copy(update={"max_context_chars": budget})
+        shown: list[str] = []
+
+        def generate(_question: str, contexts: list[dict[str, Any]]) -> str:
+            shown.extend(c["document"] for c in contexts)
+            return "answer [1]"
+
+        async def generate_async(question: str, contexts: list[dict[str, Any]]) -> str:
+            return generate(question, contexts)
+
+        with (
+            patch.object(pipeline.generator, "generate", side_effect=generate),
+            patch.object(pipeline.generator, "generate_async", side_effect=generate_async),
+        ):
+            if use_async:
+                _, citations = asyncio.run(pipeline.query_async(question, top_k=3))
+            else:
+                _, citations = pipeline.query(question, top_k=3)
+        assert len(shown) == 2
+        assert [c.text for c in citations] == shown
+
+    def test_streaming_without_a_request_locale_answers_in_the_questions_language(self) -> None:
+        pipeline = RAGPipeline()
+        pipeline.reset()
+
+        async def tokens() -> list[Any]:
+            question = "Was ist der Sinn des Lebens und warum gibt es ihn überhaupt?"
+            return [v async for kind, v in pipeline.stream_answer(question) if kind == "token"]
+
+        assert asyncio.run(tokens())[0].startswith("Ich konnte keine relevanten Informationen")
+
+    def test_streaming_without_a_request_locale_uses_the_questions_prompt(self) -> None:
+        pipeline = RAGPipeline()
+        question = "Was ist die hybride Suche und wie funktioniert sie genau?"
+        found = [{"id": "c1", "document": "Hybride Suche.", "metadata": {}, "score": 1.0}]
+        prompts: list[str] = []
+
+        def record(**request: Any) -> None:
+            prompts.append(request["system"])
+            raise LookupError  # no provider call needed
+
+        async def stream() -> None:
+            async for _ in pipeline.stream_answer(question):
+                pass
+
+        with (
+            patch.object(pipeline, "_retrieve_for_query", return_value=found),
+            patch.object(pipeline.generator._client, "request_kwargs", record),
+            patch.object(pipeline.generator._client, "complete_async", record),
+        ):
+            for answer in (stream(), pipeline.query_async(question, self_heal=False)):
+                with pytest.raises(LookupError):
+                    asyncio.run(answer)
+
+        streamed, plain = prompts
+        assert streamed == plain
 
     def test_ingest_sample_docs(self, sample_docs_dir: Path) -> None:
         pipeline = RAGPipeline()

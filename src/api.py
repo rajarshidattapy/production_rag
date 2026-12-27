@@ -1177,7 +1177,9 @@ async def query(
                 response.headers["X-RAG-Healing-Attempts"] = str(result.info.attempts)
             else:
                 answer, citations = await asyncio.wait_for(
-                    pipeline.query_async(request.question, **_retrieval_options(request)),
+                    pipeline.query_async(
+                        request.question, self_heal=False, **_retrieval_options(request)
+                    ),
                     _query_timeout(),
                 )
         except ValueError as exc:

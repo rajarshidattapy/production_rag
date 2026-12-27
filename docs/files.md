@@ -18,7 +18,7 @@ This is a RAG (Retrieval-Augmented Generation) application: it ingests documents
 | `requirements-celery.txt` | Optional Celery and Redis transport dependencies for the container build and audit. |
 | `requirements.txt` (requirements.txt)                       | Python dependencies.                                                                                                    |
 | `setup.py` (setup.py) | Package/install definition and optional Text-to-SQL extras for binary and system-linked PostgreSQL drivers.                                                                    |
-| `src/deploy/Dockerfile`                                     | Shared Docker and Podman build that installs Python dependencies in a build stage and removes pip from the runtime. |
+| `src/deploy/Dockerfile`                                     | Shared Docker and Podman build that installs Python dependencies in a build stage, copies the source, browser UI and docs, and removes pip from the runtime. |
 | `src/deploy/docker-compose.yml`                             | Shared Compose stack for the API, worker, PostgreSQL, RabbitMQ, Redis, and Chroma, with optional Kafka and observability profiles. |
 | `src/deploy/enable-vector.sql` | Enables the vector extension when Compose initializes the PostgreSQL volume. |
 | `src/deploy/podman-compose.override.yml`                     | Rootless Podman UID/GID mapping for the API and worker bind mounts. |
@@ -131,7 +131,7 @@ Optional self-healing logic that verifies the generated answer and retries intel
 | `evaluate.py` (scripts/evaluate.py)                        | Run answer-quality evaluation against an explicitly selected corpus dataset, optionally scoped to an owner.                     |
 | `evaluate_retrieval.py` (scripts/evaluate\_retrieval.py) | Measure Recall, Precision, MRR, and NDCG for an explicitly selected corpus/dataset pair. |
 | `load_test.py` (scripts/load\_test.py)                             | Concurrent-load and soak testing for `/query`.                              |
-| `operational_drill.py` (scripts/operational\_drill.py)           | Exercises operational failure/recovery scenarios.                           |
+| `operational_drill.py` (scripts/operational\_drill.py)           | Exercises failure/recovery scenarios; needs test PostgreSQL and RabbitMQ.   |
 | `bench_vector_store.py` (scripts/bench\_vector\_store.py)        | Benchmarks vector-store performance.                                        |
 | `cache_models.py` (scripts/cache\_models.py)                   | Pre-downloads/caches ML models for deployment.                              |
 | `compile_locales.py` (scripts/compile\_locales.py)           | Compiles translation `.po` files into `.mo` files.                          |

@@ -61,10 +61,27 @@ def test_compose_chroma_service_matches_the_image() -> None:
     assert "/api/v1" not in healthcheck[1], "/api/v1 returns 410 on Chroma 1.x"
 
 
-def test_docker_image_includes_the_ui() -> None:
+@pytest.mark.parametrize("served", ["index.html", "docs.html", "docs"])
+def test_docker_image_includes_the_ui_and_docs(served: str) -> None:
     text = (ROOT / "src" / "deploy" / "Dockerfile").read_text(encoding="utf-8")
     runtime = text[text.index("AS runtime") :]
-    assert re.search(r"^COPY .*\bindex\.html\b", runtime, re.M)
+    copied = [
+        path
+        for line in re.findall(r"^COPY (?!--from)(.*) \S+$", runtime, re.M)
+        for path in line.split()
+    ]
+    assert served in copied
+
+
+def test_docs_page_and_guides_link_only_to_existing_files() -> None:
+    docs = ROOT / "docs"
+    listed = re.search(r"const docs=\[(.*?)\]", (ROOT / "docs.html").read_text(encoding="utf-8"))
+    assert listed
+    linked = {docs / name for name in re.findall(r"'([^']+)'", listed[1])}
+    for guide in docs.glob("*.md"):
+        targets = re.findall(r"\]\(([^)#:]+)(?:#[^)]*)?\)", guide.read_text(encoding="utf-8"))
+        linked |= {guide.parent / target for target in targets}
+    assert [str(path) for path in linked if not path.exists()] == []
 
 
 def test_reranker_default_is_consistent() -> None:

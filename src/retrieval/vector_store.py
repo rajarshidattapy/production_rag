@@ -356,7 +356,9 @@ class VectorStore:
         """Return the maximum number of records the database accepts per add() call."""
         if self.backend == "chroma":
             try:  # an HTTP request in server mode; add() has the retries, so don't fail here
-                return min(self.ingest_batch_size, self._client.get_max_batch_size())
+                limit = self._client.get_max_batch_size()
+                if limit > 0:  # -1 when the server reports no limit
+                    return min(self.ingest_batch_size, limit)
             except Exception:
                 logger.debug("get_max_batch_size() failed, using default", exc_info=True)
         return self.ingest_batch_size

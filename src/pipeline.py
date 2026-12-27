@@ -695,7 +695,8 @@ class RAGPipeline:
             contexts = self._retrieve_for_query(question, top_k, use_hybrid, use_reranker, lang)
             if not contexts:
                 return self._no_context_answer(question)
-            answer = self.generator.generate(question, self._apply_context_budget(contexts))
+            contexts = self._apply_context_budget(contexts)
+            answer = self.generator.generate(question, contexts)
             return answer, self.citation_formatter.build_citations(contexts)
 
     async def query_async(
@@ -719,9 +720,8 @@ class RAGPipeline:
             )
             if not contexts:
                 return self._no_context_answer(question)
-            answer = await self.generator.generate_async(
-                question, self._apply_context_budget(contexts)
-            )
+            contexts = self._apply_context_budget(contexts)
+            answer = await self.generator.generate_async(question, contexts)
             return answer, self.citation_formatter.build_citations(contexts)
 
     @staticmethod
@@ -855,9 +855,11 @@ class RAGPipeline:
             self._retrieve_for_query, question, top_k, use_hybrid, use_reranker, lang
         )
         if not contexts:
+            with default_locale(lang):
+                message, citations = self._no_context_answer(question)
             yield ("contexts", [])
-            yield ("token", NO_CONTEXT_MESSAGE)
-            yield ("citations", [])
+            yield ("token", message)
+            yield ("citations", citations)
             return
 
         contexts = self._apply_context_budget(contexts)
@@ -1063,9 +1065,8 @@ class RAGPipeline:
 
     def reset(self) -> None:
         """Clear the vector store and all cached components."""
-        self._get_vector_store("en")  # always cleared, even if nothing opened it yet
-        for store in list(self._vector_stores.values()):  # another thread may open one
-            store.delete_collection()
+        for lang in sorted(_SUPPORTED_LANGUAGES):  # including any this process never opened
+            self._get_vector_store(lang).delete_collection()
         self._get_parent_store().delete_collection()
 
         self._vector_stores.clear()

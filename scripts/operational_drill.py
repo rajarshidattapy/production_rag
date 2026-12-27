@@ -10,6 +10,10 @@ would go anywhere else. Embeddings are a deterministic stub, so this measures se
 behaviour and overhead, NOT retrieval quality, real LLM latency, or real embedding/reranker
 cost. It does not exercise Docker.
 
+Start PostgreSQL and RabbitMQ first and point RAG_TEST_POSTGRES_DSN and RAG_TEST_RABBITMQ_URL
+at them (docs/testing.md has the commands). The drill uses its own schema and queue, and
+removes both.
+
 Usage:
     python scripts/operational_drill.py
     python scripts/operational_drill.py --out drill.json
@@ -171,7 +175,7 @@ class FakeOTLP:
 
 
 # ---------------------------------------------------------------------------
-# API process (--serve-api), with the embedding model stubbed out
+# API and worker processes (--serve-api, --serve-worker), with the embedding model stubbed out
 # ---------------------------------------------------------------------------
 
 
@@ -190,11 +194,7 @@ def assert_llm_stays_local() -> None:
         raise SystemExit(f"Refusing to start: LLM calls would go to {base_url or env_url!r}.")
 
 
-def serve_api(port: int) -> None:
-    assert_llm_stays_local()
-    sys.path.insert(0, str(ROOT))
-    import uvicorn
-
+def stub_embeddings() -> None:
     from src.retrieval import vector_store
 
     def encode(self, texts: list[str]) -> list[list[float]]:
@@ -206,14 +206,33 @@ def serve_api(port: int) -> None:
         return out
 
     vector_store._ChromaEmbeddingFunction._encode = encode
+
+
+def serve_api(port: int) -> None:
+    assert_llm_stays_local()
+    stub_embeddings()
+    import uvicorn
+
     uvicorn.run("src.api:app", host="127.0.0.1", port=port, log_level="warning")
 
 
+def serve_worker() -> None:
+    assert_llm_stays_local()
+    stub_embeddings()
+    from src.worker import main
+
+    main()
+
+
 class Harness:
-    def __init__(self, tmp: Path, llm: FakeLLM, postgres_dsn: str) -> None:
+    def __init__(
+        self, tmp: Path, llm: FakeLLM, postgres_dsn: str, rabbitmq_url: str, queue: str
+    ) -> None:
         self.tmp = tmp
         self.llm = llm
         self.postgres_dsn = postgres_dsn
+        self.rabbitmq_url = rabbitmq_url
+        self.queue = queue
         self.chroma_port = free_port()
         self.chroma_dir = tmp / "chroma_server"
         self.chroma: subprocess.Popen | None = None
@@ -260,6 +279,9 @@ class Harness:
             NO_PROXY="127.0.0.1",
             RAG_DATA_DIR=str(data_dir),
             RAG_POSTGRES_DSN=self.postgres_dsn,
+            RAG_INGEST_QUEUE="rabbitmq",
+            RAG_RABBITMQ_URL=self.rabbitmq_url,
+            RAG_INGEST_QUEUE_NAME=self.queue,
             RAG_VECTOR_BACKEND="chroma",
             RAG_CHROMA_PATH=str(data_dir / "chroma_db"),
             RAG_CHROMA_HOST="127.0.0.1",
@@ -284,6 +306,14 @@ class Harness:
             {**self.api_env(data_dir), **(extra_env or {})},
             self.tmp / f"api_{port}.log",
             self.tmp,  # not the repo root, so a developer's .env is never read
+        )
+
+    def start_worker(self, data_dir: Path) -> subprocess.Popen:
+        return spawn(
+            [sys.executable, str(Path(__file__).resolve()), "--serve-worker"],
+            self.api_env(data_dir),
+            self.tmp / "worker.log",
+            self.tmp,
         )
 
 
@@ -340,6 +370,7 @@ def load_test(call) -> tuple[dict[str, int], float, float, float]:
 
 def run(out: str | None) -> None:
     import httpx
+    import pika
     import psycopg
     from psycopg import sql
     from psycopg.conninfo import make_conninfo
@@ -347,19 +378,32 @@ def run(out: str | None) -> None:
     test_dsn = os.environ.get("RAG_TEST_POSTGRES_DSN")
     if not test_dsn:
         raise SystemExit("Set RAG_TEST_POSTGRES_DSN to a dedicated test PostgreSQL database.")
+    rabbitmq_url = os.environ.get("RAG_TEST_RABBITMQ_URL")
+    if not rabbitmq_url:
+        raise SystemExit("Set RAG_TEST_RABBITMQ_URL to a RabbitMQ broker for async ingestion.")
+    try:
+        pika.BlockingConnection(pika.URLParameters(rabbitmq_url)).close()
+    except (pika.exceptions.AMQPError, OSError) as exc:
+        raise SystemExit("Could not connect to RabbitMQ at RAG_TEST_RABBITMQ_URL.") from exc
 
     tmp = Path(tempfile.mkdtemp(prefix="rag_drill_"))
     llm = FakeLLM()
     schema = f"drill_{uuid.uuid4().hex}"
     identifier = sql.Identifier(schema)
-    h = Harness(tmp, llm, make_conninfo(test_dsn, options=f"-c search_path={schema},public"))
+    h = Harness(
+        tmp,
+        llm,
+        make_conninfo(test_dsn, options=f"-c search_path={schema},public"),
+        rabbitmq_url,
+        queue=schema,
+    )
     client = httpx.Client(timeout=120)
     data_a, data_b = tmp / "data_a", tmp / "data_b"
     data_b.mkdir(parents=True)
     shutil.copytree(ROOT / "data" / "sample_docs", data_a / "sample_docs")
     port_a, port_b = free_port(), free_port()
     a, b = f"http://127.0.0.1:{port_a}", f"http://127.0.0.1:{port_b}"
-    api_a = api_b = None
+    api_a = api_b = worker = None
 
     def ask(base: str, timeout: float = 120.0, **extra):
         body = {"question": QUESTION, "top_k": 3, **extra}
@@ -512,15 +556,27 @@ def run(out: str | None) -> None:
             recovered is not None,
         )
 
-        # ---- API crash ---------------------------------------------------------------
+        # ---- Async ingestion ---------------------------------------------------------
+        worker = h.start_worker(data_a)
+        (data_a / "queued.txt").write_text("Only the indexing worker reads this file.\n", "utf-8")
         job = client.post(
-            f"{a}/ingest/async", json={"source": str(data_a / "sample_docs")}, timeout=30
+            f"{a}/ingest/async", json={"source": str(data_a / "queued.txt")}, timeout=30
         ).json()["job_id"]
-        for _ in range(120):
-            state = client.get(f"{a}/ingest/jobs/{job}", timeout=10).json().get("status")
+        for _ in range(240):
+            progress = client.get(f"{a}/ingest/jobs/{job}", timeout=10).json()
+            state = progress.get("status")
             if state in ("completed", "failed"):
                 break
             time.sleep(0.5)
+        h.check(
+            "Async ingestion",
+            "The worker indexes a job queued by the API",
+            "completed, with new chunks",
+            f"{state}, {progress.get('chunks_ingested')} chunks",
+            state == "completed" and bool(progress.get("chunks_ingested")),
+        )
+
+        # ---- API crash ---------------------------------------------------------------
         before = client.get(f"{a}/stats", timeout=30).json().get("chunks_in_store")
         kill_tree(api_a)
         api_a = h.start_api(port_a, data_a)
@@ -633,7 +689,7 @@ def run(out: str | None) -> None:
             otlp.stop()
     finally:
         client.close()
-        for proc in (api_a, api_b, h.chroma):
+        for proc in (api_a, api_b, worker, h.chroma):
             if proc is not None:
                 try:
                     kill_tree(proc)
@@ -648,6 +704,11 @@ def run(out: str | None) -> None:
                 conn.execute(sql.SQL("DROP SCHEMA IF EXISTS {} CASCADE").format(identifier))
         except psycopg.Error:
             print(f"Could not remove drill schema {schema}.", file=sys.stderr)
+        try:
+            with pika.BlockingConnection(pika.URLParameters(rabbitmq_url)) as broker:
+                broker.channel().queue_delete(h.queue)
+        except (pika.exceptions.AMQPError, OSError):
+            print(f"Could not remove drill queue {h.queue}.", file=sys.stderr)
 
     h.check(
         "Isolation", "LLM calls reached the local fake", "more than 0", str(llm.hits), llm.hits > 0
@@ -665,8 +726,11 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--out", help="Also write the results to this JSON file")
     parser.add_argument("--serve-api", type=int, help=argparse.SUPPRESS)
+    parser.add_argument("--serve-worker", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
     if args.serve_api:
         serve_api(args.serve_api)
+    elif args.serve_worker:
+        serve_worker()
     else:
         run(args.out)

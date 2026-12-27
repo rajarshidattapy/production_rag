@@ -11,6 +11,20 @@ export RAG_TEST_POSTGRES_DSN=postgresql://rag:rag-test@127.0.0.1:55432/rag
 
 Wait for PostgreSQL to accept connections before running tests. In PowerShell, set the DSN with `$env:RAG_TEST_POSTGRES_DSN = 'postgresql://rag:rag-test@127.0.0.1:55432/rag'`. The suite and operational drill create and remove isolated schemas.
 
+## Operational drill
+
+The drill starts its own API, indexing worker, Chroma server, and fake LLM and OTLP endpoints. It needs the test database above and a RabbitMQ broker for asynchronous ingestion:
+
+```bash
+docker run --rm -d --name rag-rabbitmq-test -p 127.0.0.1:55672:5672 docker.io/library/rabbitmq:4.2.9-alpine
+export RAG_TEST_RABBITMQ_URL=amqp://guest:guest@127.0.0.1:55672/%2F
+python scripts/operational_drill.py
+```
+
+Wait for `docker logs rag-rabbitmq-test` to show `Server startup complete` first. In PowerShell, set the URL with `$env:RAG_TEST_RABBITMQ_URL = 'amqp://guest:guest@127.0.0.1:55672/%2F'`. The drill creates and removes its own queue, so it never consumes another queue's jobs. It exits with an error if either variable is missing or the broker is unreachable.
+
+It prints individual check results, so inspect the report rather than relying only on its process exit status. Add `--out drill-results.json` to retain the results.
+
 ## Kafka ingestion
 
 Run the transport tests with:
@@ -40,16 +54,15 @@ pytest -q tests/test_evaluation.py
 pytest -q tests/test_text2sql.py
 pytest -q tests/test_deepeval_integration.py
 python -m scripts.evaluate_retrieval --demo-fixture --modes vector,hybrid,hybrid_reranked
-python scripts/operational_drill.py
 ```
 
-The test suite covers API behavior, ingestion, retrieval, generation, self-healing, access control, citations, observability, and operations. Retrieval evaluation and the operational drill are complementary checks: the first measures relevance; the second exercises failure and recovery behavior.
+The test suite covers API behavior, ingestion, retrieval, generation, self-healing, access control, citations, observability, and operations. Retrieval evaluation and the operational drill are complementary checks: the first measures relevance; the [second](#operational-drill) exercises failure and recovery behavior.
 
 Run tests with representative provider credentials only when a test explicitly needs a live provider. Unit and integration tests should stub external LLM calls and use isolated runtime data.
 
 Install `pip install -e ".[deepeval]"` to exercise the real DeepEval metric with a stubbed judge; its optional-library tests skip when DeepEval is absent.
 
-The retrieval evaluation loads embedding models and may download model files. `--demo-fixture` is only for the repository sample corpus; use explicit `--dataset` and `--corpus` paths for a service tenant. The operational drill starts local services and uses temporary data and fake LLM and OTLP endpoints; it prints individual check results, so inspect the report rather than relying only on its process exit status. Run `python scripts/operational_drill.py --out drill-results.json` to retain the results. These checks can take substantially longer than the unit suite.
+The retrieval evaluation loads embedding models and may download model files. `--demo-fixture` is only for the repository sample corpus; use explicit `--dataset` and `--corpus` paths for a service tenant. These checks can take substantially longer than the unit suite.
 
 ## Container smoke check
 

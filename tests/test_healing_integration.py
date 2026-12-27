@@ -212,6 +212,25 @@ class TestAPIIntegration:
         assert resp.headers["X-RAG-Healing-Status"] == "passed"
         assert body["citations"]
 
+    def test_self_heal_false_wins_over_the_server_default(
+        self, client: TestClient, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        pipeline = api_app.get_pipeline()
+        _configure(pipeline, self_healing_enabled=True)
+        monkeypatch.setattr(api_app._settings, "self_healing_enabled", True)
+
+        async def plain(*_args: Any, **_kwargs: Any) -> str:
+            return "plain"
+
+        with (
+            patch.object(pipeline.generator, "generate_async", side_effect=plain),
+            patch.object(pipeline, "query_with_healing") as healing,
+        ):
+            body = client.post("/query", json={"question": QUESTION, "self_heal": False}).json()
+        assert body["answer"] == "plain"
+        assert "healing" not in body
+        healing.assert_not_called()
+
     def test_query_abstention_is_structured(self, client: TestClient) -> None:
         pipeline = api_app.get_pipeline()
         with patch.object(pipeline.generator, "generate", return_value="No citations here."):
@@ -267,6 +286,24 @@ class TestAPIIntegration:
             " world",
         ]
         assert not any(isinstance(e, dict) and "healing" in e for e in events)
+
+    @pytest.mark.parametrize(
+        ("language", "expected"),
+        [
+            ("de", "Ich konnte keine relevanten Informationen"),
+            ("es", "No pude encontrar ninguna información relevante"),
+            ("en", "I could not find any relevant information"),
+        ],
+    )
+    def test_no_context_message_is_localized_when_streamed(
+        self, client: TestClient, language: str, expected: str
+    ) -> None:
+        api_app.get_pipeline().reset()
+        request = {"json": {"question": QUESTION}, "headers": {"Accept-Language": language}}
+        answer = client.post("/query", **request).json()["answer"]
+        events = _sse_events(client.post("/query/stream", **request).text)
+        assert "".join(e.get("token", "") for e in events[:-1]) == answer
+        assert answer.startswith(expected)
 
     def test_metrics_endpoint_exposes_healing_metrics(self, client: TestClient) -> None:
         before = healing_metrics.value("rag_healing_queries_total", {"outcome": "abstained"})
