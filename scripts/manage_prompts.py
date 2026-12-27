@@ -74,10 +74,9 @@ def _audit(args: argparse.Namespace, actor: str, outcome: str, **details: object
 def main(argv: Sequence[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description="Manage versioned runtime prompts")
     parser.add_argument(
-        "--db",
-        type=Path,
-        default=settings.prompt_db_file,
-        help="Prompt SQLite database (default: RAG_PROMPT_DB_PATH or <data>/prompts.db)",
+        "--dsn",
+        default=settings.postgres_dsn,
+        help="PostgreSQL connection string (default: RAG_POSTGRES_DSN)",
     )
     parser.add_argument("--actor", help="Name recorded in the activation audit trail")
     commands = parser.add_subparsers(dest="command", required=True)
@@ -108,7 +107,9 @@ def main(argv: Sequence[str] | None = None) -> None:
 
     args = parser.parse_args(argv)
     actor = _actor(args.actor)
-    store = PromptStore(args.db)
+    if not args.dsn:
+        parser.error("RAG_POSTGRES_DSN is required.")
+    store = PromptStore(args.dsn)
 
     try:
         # This makes the CLI useful on a fresh deployment and makes new code versions visible,
@@ -116,7 +117,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         sync_builtin_prompts(actor="cli-sync", store=store)
 
         if args.command == "sync":
-            print(f"Registered built-in prompt versions in {store.path}")
+            print("Registered built-in prompt versions.")
         elif args.command == "list":
             _print_versions(store, args.name)
         elif args.command == "show":

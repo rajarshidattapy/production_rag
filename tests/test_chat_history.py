@@ -2,9 +2,6 @@
 
 from __future__ import annotations
 
-import os
-import stat
-import sys
 import threading
 import time
 from collections.abc import Iterator
@@ -36,8 +33,8 @@ def _fast_hashing_and_fresh_pipeline(monkeypatch: pytest.MonkeyPatch) -> Iterato
 
 
 @pytest.fixture
-def store(tmp_path: Path) -> ChatStore:
-    return ChatStore(tmp_path / "chat.db")
+def store(postgres_dsn: str) -> ChatStore:
+    return ChatStore(postgres_dsn)
 
 
 def _client(username: str | None = "alice") -> TestClient:
@@ -68,7 +65,7 @@ class TestPasswordStorage:
         store.create_user("alice", PASSWORD)
         store.create_user("bob", PASSWORD)
         with store._connect() as conn:
-            hashes = [r[0] for r in conn.execute("SELECT password_hash FROM users")]
+            hashes = [r["password_hash"] for r in conn.execute("SELECT password_hash FROM users")]
         assert all(PASSWORD not in h and h.startswith("scrypt$") for h in hashes)
         assert hashes[0] != hashes[1]
 
@@ -91,13 +88,9 @@ class TestPasswordStorage:
         user = store.create_user("alice", PASSWORD)
         token = store.create_session(user.id, 60)
         with store._connect() as conn:
-            stored = conn.execute("SELECT token_hash FROM sessions").fetchone()[0]
+            stored = conn.execute("SELECT token_hash FROM sessions").fetchone()["token_hash"]
         assert token != stored
         assert store.user_for_session(token) == user
-
-    @pytest.mark.skipif(sys.platform == "win32", reason="POSIX file modes")
-    def test_database_is_private_to_the_owner(self, store: ChatStore) -> None:
-        assert stat.S_IMODE(os.stat(store.path).st_mode) == 0o600
 
 
 class TestAccountRules:
@@ -158,7 +151,7 @@ class TestAccountRules:
         assert store.user_for_session(expired) is None
         store.create_session(user.id, 60)
         with store._connect() as conn:
-            assert conn.execute("SELECT COUNT(*) FROM sessions").fetchone()[0] == 1
+            assert conn.execute("SELECT COUNT(*) FROM sessions").fetchone()["count"] == 1
 
     def test_deleting_a_user_deletes_their_history(self, store: ChatStore) -> None:
         user = store.create_user("alice", PASSWORD)
@@ -171,7 +164,7 @@ class TestAccountRules:
         assert store.user_for_session(token) is None
         with store._connect() as conn:
             for table in ("chats", "messages", "sessions"):
-                assert conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0] == 0
+                assert conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()["count"] == 0
 
 
 class TestChatStore:
@@ -223,7 +216,7 @@ class TestChatStore:
     def test_reopening_keeps_data_and_schema(self, store: ChatStore) -> None:
         user = store.create_user("alice", PASSWORD)
         chat = store.create_chat(user.id)
-        reopened = ChatStore(store.path)
+        reopened = ChatStore(store.dsn)
         assert reopened.list_chats(user.id)[0]["id"] == chat["id"]
 
 
@@ -490,7 +483,7 @@ class TestChatApi:
         with patch.object(api_app.get_pipeline().generator, "generate_async", delete_then_answer):
             assert _ask(client, chat_id).status_code == 404
         with store._connect() as conn:
-            assert conn.execute("SELECT COUNT(*) FROM messages").fetchone()[0] == 0
+            assert conn.execute("SELECT COUNT(*) FROM messages").fetchone()["count"] == 0
 
 
 class TestIsolationBetweenUsers:
@@ -603,7 +596,7 @@ class TestDatabaseStaysPrivate:
     @pytest.mark.parametrize("suffix", ["", "-wal", "-shm"])
     def test_database_files_cannot_be_ingested(self, suffix: str) -> None:
         client = _client()
-        target = Path(str(settings.chat_db_file) + suffix)
+        target = settings.data_dir / f"chat.db{suffix}"
         target.touch()
         response = client.post("/ingest", json={"source": str(target)})
         assert response.status_code == 400
@@ -618,9 +611,6 @@ class TestDatabaseStaysPrivate:
         chunks = api_app.get_pipeline().vector_store.get_all_chunks()
         assert chunks
         assert all("secretuser" not in c["document"] for c in chunks)
-
-    def test_default_location_follows_the_data_directory(self, tmp_path: Path) -> None:
-        assert settings.chat_db_file == tmp_path / "chat.db"
 
 
 class TestManageUsersCli:

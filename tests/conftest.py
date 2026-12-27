@@ -2,15 +2,20 @@
 
 from __future__ import annotations
 
+import os
 import sys
+import uuid
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from threading import Event
 
 import pytest
+from psycopg import sql
+from psycopg.conninfo import make_conninfo
 
 from src.config import Settings
+from src.database import close_postgres_pool, connect
 from src.ingestion.chunker import Chunker
 from src.ingestion.loader import Document
 
@@ -34,6 +39,34 @@ def _raise_windows_open_file_limit() -> None:
 _raise_windows_open_file_limit()
 
 
+@pytest.fixture(scope="session")
+def postgres_test_server() -> str:
+    dsn = os.environ.get("RAG_TEST_POSTGRES_DSN")
+    if not dsn:
+        pytest.exit("Set RAG_TEST_POSTGRES_DSN to a dedicated test PostgreSQL database.")
+    with connect(dsn) as conn:
+        conn.execute("CREATE EXTENSION IF NOT EXISTS vector")
+    return dsn
+
+
+@pytest.fixture(autouse=True)
+def postgres_dsn(postgres_test_server: str, monkeypatch: pytest.MonkeyPatch) -> Iterator[str]:
+    from src.config import settings
+
+    schema = f"test_{uuid.uuid4().hex}"
+    identifier = sql.Identifier(schema)
+    with connect(postgres_test_server) as conn:
+        conn.execute(sql.SQL("CREATE SCHEMA {}").format(identifier))
+    dsn = make_conninfo(postgres_test_server, options=f"-c search_path={schema},public")
+    monkeypatch.setattr(settings, "postgres_dsn", dsn)
+    try:
+        yield dsn
+    finally:
+        close_postgres_pool(dsn)
+        with connect(postgres_test_server) as conn:
+            conn.execute(sql.SQL("DROP SCHEMA {} CASCADE").format(identifier))
+
+
 @pytest.fixture(autouse=True)
 def isolate_chroma_path(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Force all tests to use an isolated ChromaDB directory, avoiding locks.
@@ -47,6 +80,7 @@ def isolate_chroma_path(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None
     # A developer's .env may point at a real Chroma server. Tests must never touch it.
     monkeypatch.setattr(settings, "chroma_host", None)
     monkeypatch.setattr(settings, "chroma_port", None)
+    monkeypatch.setattr(settings, "vector_backend", "chroma")
     monkeypatch.setattr(settings, "data_dir", tmp_path)
     monkeypatch.setattr(settings, "allow_store_reset", True)
     monkeypatch.setattr(settings, "ingest_queue", "rabbitmq")
@@ -56,7 +90,7 @@ def isolate_chroma_path(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None
 
 @pytest.fixture(autouse=True)
 def local_ingest_worker(
-    isolate_chroma_path: None, monkeypatch: pytest.MonkeyPatch
+    isolate_chroma_path: None, postgres_dsn: str, monkeypatch: pytest.MonkeyPatch
 ) -> Iterator[Event]:
     """Exercise API/worker behavior without requiring RabbitMQ in unit tests."""
     from src import api

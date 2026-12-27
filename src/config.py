@@ -12,6 +12,7 @@ from src.deploy.secret_files import SecretFilesSource
 
 # Collection and role names: lowercase, so "HR" and "hr" can't become two different roles.
 AccessName = Annotated[str, StringConstraints(pattern=r"^[a-z0-9][a-z0-9_.-]{0,63}$")]
+VectorBackend = Literal["chroma", "pgvector"]
 
 # Read from a secrets manager's files first (see src/deploy/secret_files.py), then the environment.
 SECRET_FIELDS = (
@@ -20,6 +21,7 @@ SECRET_FIELDS = (
     "api_key",
     "redis_url",
     "rabbitmq_url",
+    "postgres_dsn",
     "celery_broker_url",
 )
 
@@ -45,8 +47,8 @@ class Settings(BaseSettings):
     chroma_port: int | None = None
     golden_dataset_path: Path = Path("data/golden_dataset/dataset.jsonl")
     eval_results_path: Path = Path("data/eval_results")
-    # Immutable runtime prompt versions and their active/rollback history.
-    prompt_db_path: Path | None = None
+    postgres_dsn: str | None = Field(default=None, repr=False)
+    vector_backend: VectorBackend = "chroma"
 
     # ---------- Embedding model ----------
     embedding_model: str = "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2"
@@ -195,8 +197,6 @@ class Settings(BaseSettings):
     redact_answers: bool = False
 
     # ---------- Accounts and chat history ----------
-    # SQLite file holding accounts and chats. Defaults to <data_dir>/chat.db.
-    chat_db_path: Path | None = None
     # Turn off once accounts exist; scripts/manage_users.py can still create them.
     allow_signup: bool = True
     min_password_length: int = Field(default=8, ge=8)
@@ -250,14 +250,6 @@ class Settings(BaseSettings):
     ) -> tuple[PydanticBaseSettingsSource, ...]:
         secret_files = SecretFilesSource(settings_cls, SECRET_FIELDS)
         return init_settings, secret_files, env_settings, dotenv_settings, file_secret_settings
-
-    @property
-    def chat_db_file(self) -> Path:
-        return self.chat_db_path or self.data_dir / "chat.db"
-
-    @property
-    def prompt_db_file(self) -> Path:
-        return self.prompt_db_path or self.data_dir / "prompts.db"
 
     @property
     def audit_log_file(self) -> Path:

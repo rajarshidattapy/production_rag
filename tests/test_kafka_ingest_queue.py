@@ -292,7 +292,7 @@ def test_cancel_through_another_replica_stops_a_waiting_job(
 ) -> None:
     monkeypatch.setattr(api_app, "_publish_ingest_job", lambda _: None)
     job_id = api_app._enqueue_ingest_job(data_dir / "doc.txt")
-    worker_store = IngestJobStore(api_app.get_ingest_job_store().path)
+    worker_store = IngestJobStore(api_app.get_ingest_job_store().dsn)
     assert api_app.cancel_ingest_job(job_id).cancel_requested
     monkeypatch.setattr(api_app, "get_ingest_job_store", lambda: worker_store)
     monkeypatch.setattr(

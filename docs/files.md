@@ -1,6 +1,6 @@
 # Repository file map
 
-This is a RAG (Retrieval-Augmented Generation) application: it ingests documents, indexes them in ChromaDB, retrieves relevant passages, asks an LLM to generate a cited answer, and exposes everything through an API, browser UI, CLI scripts, and MCP tools.
+This is a RAG (Retrieval-Augmented Generation) application: it ingests documents, indexes them in ChromaDB or pgvector, retrieves relevant passages, asks an LLM to generate a cited answer, and exposes everything through an API, browser UI, CLI scripts, and MCP tools.
 
 ## Project root
 
@@ -9,18 +9,21 @@ This is a RAG (Retrieval-Augmented Generation) application: it ingests documents
 | ----------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------- |
 | `src` (src)                                                 | Main Python application code.                                                                                           |
 | `tests` (tests)                                             | Automated tests for every major feature.                                                                                |
-| `data` (data)                                               | Runtime data: uploaded documents, vector index, SQLite databases, evaluation datasets.                                  |
+| `data` (data)                                               | Runtime data: uploaded documents, local retrieval indexes, evaluation datasets.                                  |
 | `scripts` (scripts)                                         | Command-line utilities for ingesting, querying, evaluating, benchmarking, and administration.                           |
 | `docs` (docs)                                               | Focused project documentation: overview, API, MCP, monitoring, evaluation, self-healing, security, deployment, testing, production readiness, novelties, and file map. |
-| `index.html` (index.html)                                   | Single-page browser chat/upload UI served by the API.                                                                   |
+| `index.html` (index.html)                                   | Browser chat, upload, and per-browser vector database selection.                                                                   |
 | `docs.html` (docs.html)                                     | Browser-based renderer for the Markdown files in `docs/`.                                                               |
 | `pyproject.toml` (pyproject.toml)                           | Python project metadata, tooling configuration, lint/test settings.                                                     |
 | `requirements-celery.txt` | Optional Celery and Redis transport dependencies for the container build and audit. |
 | `requirements.txt` (requirements.txt)                       | Python dependencies.                                                                                                    |
 | `setup.py` (setup.py) | Package/install definition and optional Text-to-SQL extras for binary and system-linked PostgreSQL drivers.                                                                    |
-| `src/deploy/Dockerfile`                                     | Container image build instructions for the API/worker.                                                                  |
+| `src/deploy/Dockerfile`                                     | Shared Docker and Podman image build for the API and worker. |
+| `src/deploy/docker-compose.yml`                             | Shared Compose stack for the API, worker, PostgreSQL, RabbitMQ, Redis, and Chroma, with optional Kafka and observability profiles. |
+| `src/deploy/enable-vector.sql` | Enables the vector extension when Compose initializes the PostgreSQL volume. |
+| `src/deploy/podman-compose.override.yml`                     | Rootless Podman UID/GID mapping for the API and worker bind mounts. |
+| `src/deploy/README.md`                                      | Container build context and deployment guide link. |
 | `src/deploy/compose.celery.yml` | Opt-in Celery transport and durable Redis broker. |
-| `src/deploy/docker-compose.yml`                             | Local deployment for the API, worker, RabbitMQ, Redis, and Chroma, with optional Kafka and observability profiles.                                      |
 | [deploy/observability](../deploy/observability) | Prometheus scrape settings, Grafana provisioning, and the multi-replica dashboard. |
 | [tests/test_observability_stack.py](../tests/test_observability_stack.py) | Checks Compose profiles, mount paths, scrape settings, and dashboard queries. |
 | `.env`                        | Local runtime settings and secrets; do not commit/share it.                                                             |
@@ -41,6 +44,7 @@ This is a RAG (Retrieval-Augmented Generation) application: it ingests documents
 | Core orchestration | `pipeline.py` (src/pipeline.py)                        | The central RAG flow: load → screen → chunk → index → retrieve → generate → cite; also controls access and document visibility. |
 | Text-to-SQL | `text2sql.py` | Generates and validates restricted PostgreSQL SELECTs and retrieves bounded results with a read-only transaction. Loaded only by the optional SQL route. |
 | Settings           | `config.py` (src/config.py)                                | Reads and validates `RAG_*` environment configuration.                                                                          |
+| PostgreSQL | `database.py` (src/database.py) | Bounded connection pools, schema initialization, and readiness checks. |
 | Celery transport | `celery_app.py` (src/celery_app.py) | Publishes job IDs and consumes them using the shared ingestion job store. |
 | Background worker  | `worker.py` (src/worker.py)                                | RabbitMQ or Kafka consumer that processes queued ingestion jobs.                                                                         |
 | MCP                | `mcp_server.py` (src/mcp\_server.py)                       | Read-only MCP interface for external AI clients: search, ask, inspect passages/sections/documents.                              |
@@ -60,7 +64,7 @@ This is a RAG (Retrieval-Augmented Generation) application: it ingests documents
 | `screening.py` (src/ingestion/screening.py) | Detects/removes unsafe hidden text, prompt-injection signals, secrets, and PII.            |
 | `chunker.py` (src/ingestion/chunker.py)         | Splits documents into parent sections and retrieval chunks.                                |
 | `metadata.py` (src/ingestion/metadata.py)     | Builds and validates metadata such as versions, hashes, source details, and access fields. |
-| `jobs.py` (src/ingestion/jobs.py)                     | SQLite-backed ingestion-job state, progress, cancellation, retries.                        |
+| `jobs.py` (src/ingestion/jobs.py)                     | PostgreSQL-backed ingestion jobs, including their target vector database, progress, cancellation, and retries.                        |
 | `queue.py` (src/ingestion/queue.py)                 | RabbitMQ publishing and consumption for background ingestion. |
 | [kafka.py](../src/ingestion/kafka.py) | Optional single-partition Kafka transport and manual offset commits for ingest job IDs. |
 
@@ -70,7 +74,8 @@ This is a RAG (Retrieval-Augmented Generation) application: it ingests documents
 
 | File                                                                                     | Purpose                                                                                          |
 | ---------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------ |
-| `vector_store.py` (src/retrieval/vector\_store.py) | ChromaDB storage, embeddings, language collections, filtering, deduplication, and vector search. |
+| `vector_store.py` (src/retrieval/vector\_store.py) | Shared ChromaDB and pgvector embedding and retrieval interface, language collections, filtering, deduplication, and vector search. |
+| `pgvector_store.py` (src/retrieval/pgvector_store.py) | PostgreSQL vector collections, metadata filters, and exact cosine search. |
 | `hybrid.py` (src/retrieval/hybrid.py)            | BM25 keyword retrieval plus vector search fused through reciprocal-rank fusion.                  |
 | `reranker.py` (src/retrieval/reranker.py)    | Cross-encoder reranking to reorder retrieved passages by relevance.                              |
 
@@ -109,7 +114,7 @@ Optional self-healing logic that verifies the generated answer and retries intel
 
 | Folder                        | Purpose                                                                                          |
 | ----------------------------- | ------------------------------------------------------------------------------------------------ |
-| `chat` (src/chat)             | SQLite chat history, users, authentication, sessions, and rate limits.                           |
+| `chat` (src/chat)             | PostgreSQL chat history, users, authentication, sessions, and rate limits.                           |
 | `evaluation` (src/evaluation) | Corpus- and owner-scoped golden-dataset evaluation for answer quality, retrieval quality, relevance, and faithfulness; `deepeval_scorer.py` adds optional reference-based correctness. |
 | `monitoring` (src/monitoring) | Prometheus metrics, OpenTelemetry tracing, Langfuse hooks, pricing/usage tracking wrappers.      |
 | `translator` (src/translator) | English, German, and Spanish translation catalogs (`.po` source / `.mo` compiled).               |
@@ -131,6 +136,7 @@ Optional self-healing logic that verifies the generated answer and retries intel
 | `cache_models.py` (scripts/cache\_models.py)                   | Pre-downloads/caches ML models for deployment.                              |
 | `compile_locales.py` (scripts/compile\_locales.py)           | Compiles translation `.po` files into `.mo` files.                          |
 | `manage_prompts.py` (scripts/manage\_prompts.py)             | Create/list/activate/roll back prompts.                                     |
+| `migrate_sqlite.py` (scripts/migrate_sqlite.py) | One-time offline import of legacy SQLite application state into PostgreSQL. |
 | `manage_users.py` (scripts/manage\_users.py)                     | User/account administration.                                                |
 | `bump_version.py` (scripts/bump\_version.py)                 | Updates the project version consistently.                                   |
 
@@ -144,9 +150,8 @@ Optional self-healing logic that verifies the generated answer and retries intel
 | `golden_dataset` (data/golden\_dataset) | Bundled sample-corpus fixtures; store customer datasets and baselines with their evaluated corpus.  |
 | `uploads/`                              | PDFs uploaded from the browser UI.                                        |
 | `chroma_db/`, `chroma_server/`          | Persisted ChromaDB vector-store files.                                    |
-| `bm25_index_rag_docs_en.json`           | Persisted English BM25 keyword index.                                     |
-| `chat.db`                               | SQLite database for users, sessions, chats, messages, and ingestion jobs. |
-| `prompts.db`                            | SQLite database holding managed prompt versions.                          |
+| `pgvector/` | BM25 keyword indexes associated with the pgvector backend. |
+| `bm25_index_*.idx` and `*.idx.delta`   | Persisted BM25 keyword indexes and incremental updates.                   |
 | `eval_results/`                         | Generated evaluation results.                                             |
 | `monitoring/`                           | Locally persisted monitoring/tracing-related runtime data.                |
 

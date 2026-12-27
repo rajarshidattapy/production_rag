@@ -1,6 +1,22 @@
 services:
+  postgres:
+    image: docker.io/pgvector/pgvector:0.8.2-pg17
+    environment:
+      POSTGRES_DB: rag
+      POSTGRES_USER: rag
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-rag-local-only}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./enable-vector.sql:/docker-entrypoint-initdb.d/10-enable-vector.sql:ro,z
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "rag", "-d", "rag"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+
   rabbitmq:
-    image: rabbitmq:4.2.9-alpine
+    image: docker.io/library/rabbitmq:4.2.9-alpine
     container_name: rag-rabbitmq
     environment:
       RABBITMQ_DEFAULT_USER: rag
@@ -15,9 +31,9 @@ services:
       start_period: 20s
 
   redis:
-    image: redis:7.2.17-alpine
+    image: docker.io/library/redis:7.2.17-alpine
     container_name: rag-redis
-    command: redis-server --save "" --appendonly no --maxmemory 256mb --maxmemory-policy allkeys-lru
+    command: ["redis-server", "--save", "", "--appendonly", "no", "--maxmemory", "256mb", "--maxmemory-policy", "allkeys-lru"]
     # Cache and rate-limit state is intentionally ephemeral and Redis is not published to the host.
     restart: unless-stopped
     healthcheck:
@@ -58,13 +74,13 @@ services:
       start_period: 20s
 
   chroma:
-    image: chromadb/chroma:1.5.9
+    image: docker.io/chromadb/chroma:1.5.9
     container_name: rag-chromadb
     volumes:
       # Chroma 1.x persists to /data (see /config.yaml in the image), not /chroma/chroma.
       - chroma_data:/data
     # No host port mapping: Chroma is reachable only over the internal
-    # Docker network (by the `api` service, via RAG_CHROMA_HOST=chroma).
+    # Compose network (by the `api` service, via RAG_CHROMA_HOST=chroma).
     # A published host port here would expose Chroma's unauthenticated
     # REST API directly to the network, bypassing the API service's
     # optional bearer-auth entirely (see chromadb PYSEC-2026-311 —
@@ -93,6 +109,8 @@ services:
     environment:
       - RAG_CHROMA_HOST=chroma
       - RAG_CHROMA_PORT=8000
+      - RAG_VECTOR_BACKEND=${RAG_VECTOR_BACKEND:-chroma}
+      - RAG_POSTGRES_DSN=${RAG_POSTGRES_DSN:-postgresql://rag:rag-local-only@postgres:5432/rag}
       - RAG_EMBEDDING_MODEL=${RAG_EMBEDDING_MODEL:-sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2}
       - RAG_EMBEDDING_DIM=${RAG_EMBEDDING_DIM:-384}
       - RAG_CHUNK_SIZE=${RAG_CHUNK_SIZE:-800}
@@ -124,12 +142,14 @@ services:
       - OPENAI_API_KEY=${OPENAI_API_KEY:-}
       - ANTHROPIC_API_KEY=${ANTHROPIC_API_KEY:-}
     volumes:
-      - ../../data:/app/data
+      - ../../data:/app/data:z
       # Secrets as files, one per variable named in lowercase (openai_api_key, rag_api_key,
       # rag_rabbitmq_url, ...). A file here wins over the variable above, so production
-      # keeps keys out of .env and `docker inspect`. Owner uid 1001, mode 600.
-      - ../../secrets:/run/secrets:ro
+      # keeps keys out of .env and container metadata. Container owner UID 1001, mode 600.
+      - ../../secrets:/run/secrets:ro,z
     depends_on:
+      postgres:
+        condition: service_healthy
       chroma:
         condition: service_healthy
       redis:
@@ -155,6 +175,8 @@ services:
     environment:
       - RAG_CHROMA_HOST=chroma
       - RAG_CHROMA_PORT=8000
+      - RAG_VECTOR_BACKEND=${RAG_VECTOR_BACKEND:-chroma}
+      - RAG_POSTGRES_DSN=${RAG_POSTGRES_DSN:-postgresql://rag:rag-local-only@postgres:5432/rag}
       - RAG_EMBEDDING_MODEL=${RAG_EMBEDDING_MODEL:-sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2}
       - RAG_EMBEDDING_DIM=${RAG_EMBEDDING_DIM:-384}
       - RAG_CHUNK_SIZE=${RAG_CHUNK_SIZE:-800}
@@ -176,9 +198,11 @@ services:
       - OPENAI_API_KEY=${OPENAI_API_KEY:-}
       - ANTHROPIC_API_KEY=${ANTHROPIC_API_KEY:-}
     volumes:
-      - ../../data:/app/data
-      - ../../secrets:/run/secrets:ro
+      - ../../data:/app/data:z
+      - ../../secrets:/run/secrets:ro,z
     depends_on:
+      postgres:
+        condition: service_healthy
       chroma:
         condition: service_healthy
       redis:
@@ -249,6 +273,7 @@ services:
 
 volumes:
   chroma_data:
+  postgres_data:
   kafka_data:
   prometheus_data:
   grafana_data:

@@ -1,4 +1,4 @@
-
+1\) graph rag - **Neo4j**
 
 Stage 5: Guardrails & Safety Engineering
 Input/output filtering, NeMo Guardrails, Guardrails AI, policy-as-code, blocking malicious prompts.

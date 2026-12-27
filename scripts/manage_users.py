@@ -41,7 +41,7 @@ def main(argv: Sequence[str] | None = None) -> None:
     commands.add_parser("list", help="List usernames")
     args = parser.parse_args(argv)
 
-    store = ChatStore(settings.chat_db_file)
+    store = ChatStore(settings.postgres_dsn)
 
     def done(succeeded: bool) -> None:
         audit.record(

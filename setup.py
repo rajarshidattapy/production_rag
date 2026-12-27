@@ -3,7 +3,7 @@
 from setuptools import find_packages, setup
 
 SQL_PARSER = "sqlglot>=26,<28"
-SQL_BINARY = [SQL_PARSER, "psycopg[binary]>=3.2,<4"]
+SQL_BINARY = [SQL_PARSER, "psycopg[binary,pool]>=3.2,<4"]
 
 setup(
     name="production-grade-rag",
@@ -23,6 +23,7 @@ setup(
         "sentence-transformers>=2.2.0",
         "numpy>=1.24.0",
         "openai>=1.0.0",
+        "psycopg[binary,pool]>=3.2,<4",
         "redis[hiredis]>=7.3,<9",
         "pika>=1.3.2,<2",
         "confluent-kafka>=2.16.1,<3",

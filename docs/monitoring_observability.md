@@ -22,4 +22,6 @@ Pipeline traces cover query, retrieval, reranking, generation, and healing steps
 
 Alert on readiness failures, elevated HTTP 5xx rate, p95 request latency, queue backlog, and sustained self-healing failures or abstentions. Do not use raw questions or documents as Prometheus labels; that would create unbounded cardinality and expose user data.
 
+The base stack includes PostgreSQL, RabbitMQ, Redis, and Chroma.
+
 Run an OTLP collector separately when exporting telemetry from the Compose deployment. Review trace attributes and collector access before sending potentially sensitive input or output metadata to a telemetry backend.

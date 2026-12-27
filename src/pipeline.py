@@ -237,13 +237,19 @@ class RAGPipeline:
 
     @property
     def vector_store(self) -> VectorStore:
-        """The Chroma-backed vector store (defaulting to English for backward compatibility)."""
+        """The configured vector store (defaulting to English for backward compatibility)."""
         return self._get_vector_store("en")
 
     def _open_store(self, collection_name: str) -> VectorStore:
         return VectorStore(
             collection_name=collection_name,
-            persist_path=self.config.chroma_path,
+            persist_path=(
+                self.config.data_dir / "pgvector" / "vectors"
+                if self.config.vector_backend == "pgvector"
+                else self.config.chroma_path
+            ),
+            backend=self.config.vector_backend,
+            postgres_dsn=self.config.postgres_dsn,
             embedding_model=self.config.embedding_model,
             embedding_dim=self.config.embedding_dim,
             chroma_host=self.config.chroma_host,
